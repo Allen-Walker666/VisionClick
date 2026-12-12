@@ -1,0 +1,774 @@
+package com.example.overlay
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.DisplayMetrics
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.example.R
+import com.example.service.MonitorState
+import com.example.service.MonitorStatusInfo
+import com.example.vision.DetectedScreenText
+import kotlin.math.abs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+/**
+ * Manages the floating control bar and interactive "Crosshair" (Прицел) word picker
+ * drawn over other applications via [WindowManager] with [WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY].
+ *
+ * Built completely programmatically without XML layouts.
+ */
+class OverlayManager(
+    private val context: Context,
+    private val stateFlow: StateFlow<MonitorState>,
+    private val statusInfoFlow: StateFlow<MonitorStatusInfo>,
+    private val isPausedFlow: StateFlow<Boolean>,
+    private val onTogglePause: () -> Unit,
+    private val onRequestCrosshairScan: () -> Unit,
+    private val onWordSelected: (DetectedScreenText) -> Unit,
+    private val onRegionSelected: (Rect) -> Unit,
+    private val onCloseService: () -> Unit,
+) {
+    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var stateObserverJob: Job? = null
+    private var panelView: View? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+
+    private var statusDotView: View? = null
+    private var statusTextView: TextView? = null
+    private var startPauseButton: TextView? = null
+    private var crosshairButton: TextView? = null
+
+    private var pickerView: View? = null
+    private var regionSelectorView: View? = null
+    private var isCrosshairScanning: Boolean = false
+
+    val isShowing: Boolean
+        get() = panelView != null
+
+    val isPickerVisible: Boolean
+        get() = pickerView != null
+
+    val isInteractiveOverlayOpen: Boolean
+        get() = pickerView != null || regionSelectorView != null
+
+    /**
+     * Attaches the compact draggable floating control bar if overlay permission is granted.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    fun show() {
+        if (panelView != null) return
+        if (!Settings.canDrawOverlays(context)) {
+            Log.w(TAG, "Cannot attach floating overlay: SYSTEM_ALERT_WINDOW not granted")
+            return
+        }
+
+        val root =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(24).toFloat()
+                        setColor(Color.parseColor("#E60D1520"))
+                        setStroke(dp(1), Color.parseColor("#5500E676"))
+                    }
+                elevation = dp(10).toFloat()
+            }
+
+        val dot =
+            View(context).apply {
+                layoutParams =
+                    LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(5) }
+                background = circleDrawable(Color.parseColor("#00E676"))
+            }
+        statusDotView = dot
+
+        val statusLabel =
+            TextView(context).apply {
+                text = context.getString(R.string.overlay_status_searching)
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = dp(86)
+                setPadding(0, 0, dp(4), 0)
+            }
+        statusTextView = statusLabel
+
+        val pauseBtn =
+            createActionChip(
+                label = context.getString(R.string.overlay_btn_pause),
+                bgColor = Color.parseColor("#1D2C40"),
+                textColor = Color.parseColor("#00E676"),
+                horizontalPaddingDp = 7,
+            ) {
+                onTogglePause()
+            }
+        startPauseButton = pauseBtn
+
+        val aimBtn =
+            createActionChip(
+                label = context.getString(R.string.overlay_btn_crosshair),
+                bgColor = Color.parseColor("#113742"),
+                textColor = Color.parseColor("#18FFFF"),
+                horizontalPaddingDp = 7,
+            ) {
+                if (!isCrosshairScanning) {
+                    setCrosshairScanning(true)
+                    onRequestCrosshairScan()
+                }
+            }
+        crosshairButton = aimBtn
+
+        val closeBtn =
+            createActionChip(
+                label = context.getString(R.string.overlay_btn_close_symbol),
+                bgColor = Color.parseColor("#421722"),
+                textColor = Color.parseColor("#FF7A8A"),
+                horizontalPaddingDp = 8,
+            ) {
+                dismissCrosshairPicker()
+                onCloseService()
+            }.apply {
+                contentDescription = context.getString(R.string.overlay_btn_close)
+            }
+
+        root.addView(dot)
+        root.addView(statusLabel)
+        root.addView(pauseBtn)
+        root.addView(aimBtn)
+        root.addView(closeBtn)
+
+        val params =
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = dp(14)
+                y = dp(110)
+            }
+
+        attachDragBehavior(root, params)
+
+        try {
+            windowManager.addView(root, params)
+            panelView = root
+            panelParams = params
+            observeServiceState()
+        } catch (ex: Exception) {
+            Log.e(TAG, "Failed to attach floating overlay panel", ex)
+        }
+    }
+
+    /**
+     * Temporarily hides or restores the overlay views without detaching them from [WindowManager],
+     * preventing the floating bar from occluding underlying game UI during frame capture or clicks.
+     */
+    fun setTemporarilyHidden(hidden: Boolean) {
+        val targetVisibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        panelView?.visibility = targetVisibility
+        if (hidden) {
+            pickerView?.visibility = View.INVISIBLE
+        }
+    }
+
+    /**
+     * Returns the current screen-space rectangle of the floating control panel,
+     * or null if the panel is hidden or not attached.
+     */
+    fun getOverlayScreenBounds(): Rect? {
+        val view = panelView ?: return null
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+            return null
+        }
+        val location = IntArray(2)
+        view.getLocationOnScreen(location)
+        val left = location[0]
+        val top = location[1]
+        return Rect(left, top, left + view.width, top + view.height)
+    }
+
+    fun setCrosshairScanning(scanning: Boolean) {
+        isCrosshairScanning = scanning
+        crosshairButton?.text =
+            if (scanning) {
+                context.getString(R.string.overlay_btn_crosshair_busy)
+            } else {
+                context.getString(R.string.overlay_btn_crosshair)
+            }
+    }
+
+    /**
+     * Displays an interactive translucent picker over the game listing every text/button
+     * detected by ML Kit so the user can save a rule in 1 tap.
+     */
+    fun showCrosshairPicker(detectedTexts: List<DetectedScreenText>) {
+        setCrosshairScanning(false)
+        dismissCrosshairPicker()
+        if (!Settings.canDrawOverlays(context)) return
+
+        val (screenW, screenH) = resolveScreenSize()
+        val cardWidth = (screenW * 0.88f).toInt().coerceIn(dp(260), dp(420))
+        val maxListHeight = (screenH * 0.48f).toInt().coerceAtLeast(dp(180))
+
+        val card =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(16), dp(16), dp(14))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(22).toFloat()
+                        setColor(Color.parseColor("#F20D1520"))
+                        setStroke(dp(1), Color.parseColor("#6618FFFF"))
+                    }
+                elevation = dp(14).toFloat()
+            }
+
+        val title =
+            TextView(context).apply {
+                text = context.getString(R.string.crosshair_picker_title)
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+
+        val subtitle =
+            TextView(context).apply {
+                text =
+                    if (detectedTexts.isEmpty()) {
+                        context.getString(R.string.crosshair_picker_empty)
+                    } else {
+                        context.getString(R.string.crosshair_picker_subtitle, detectedTexts.size)
+                    }
+                setTextColor(Color.parseColor("#8DA2BC"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dp(4), 0, dp(12))
+            }
+
+        card.addView(title)
+        card.addView(subtitle)
+
+        val selectRegionBtn =
+            TextView(context).apply {
+                text = context.getString(R.string.crosshair_select_region_btn)
+                setTextColor(Color.parseColor("#032111"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minHeight = dp(40)
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(12).toFloat()
+                        setColor(Color.parseColor("#00E676"))
+                    }
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        bottomMargin = dp(12)
+                    }
+                setOnClickListener {
+                    dismissCrosshairPicker()
+                    showRegionSelectorOverlay()
+                }
+            }
+        card.addView(selectRegionBtn)
+
+        if (detectedTexts.isNotEmpty()) {
+            val listContainer =
+                LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+
+            detectedTexts.forEachIndexed { index, item ->
+                val row =
+                    LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background =
+                            GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(12).toFloat()
+                                setColor(Color.parseColor("#162233"))
+                                setStroke(dp(1), Color.parseColor("#2B3F59"))
+                            }
+                        layoutParams =
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply {
+                                if (index > 0) topMargin = dp(8)
+                            }
+                        setOnClickListener {
+                            dismissCrosshairPicker()
+                            onWordSelected(item)
+                        }
+                    }
+
+                val wordText =
+                    TextView(context).apply {
+                        text = item.text
+                        setTextColor(Color.parseColor("#EBF3FF"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams =
+                            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+
+                val addBadge =
+                    TextView(context).apply {
+                        text = context.getString(R.string.crosshair_picker_add_badge)
+                        setTextColor(Color.parseColor("#032111"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(10), dp(5), dp(10), dp(5))
+                        background =
+                            GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(999).toFloat()
+                                setColor(Color.parseColor("#00E676"))
+                            }
+                        layoutParams =
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply {
+                                marginStart = dp(10)
+                            }
+                    }
+
+                row.addView(wordText)
+                row.addView(addBadge)
+                listContainer.addView(row)
+            }
+
+            val scrollView =
+                ScrollView(context).apply {
+                    isVerticalScrollBarEnabled = true
+                    layoutParams =
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            maxListHeight,
+                        )
+                    addView(listContainer)
+                }
+            card.addView(scrollView)
+        }
+
+        val footer =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(14), 0, 0)
+            }
+
+        val rescanBtn =
+            createActionChip(
+                label = context.getString(R.string.crosshair_picker_rescan),
+                bgColor = Color.parseColor("#113742"),
+                textColor = Color.parseColor("#18FFFF"),
+                horizontalPaddingDp = 14,
+            ) {
+                dismissCrosshairPicker()
+                setCrosshairScanning(true)
+                onRequestCrosshairScan()
+            }
+
+        val cancelBtn =
+            createActionChip(
+                label = context.getString(R.string.action_cancel),
+                bgColor = Color.parseColor("#233348"),
+                textColor = Color.parseColor("#EBF3FF"),
+                horizontalPaddingDp = 14,
+            ) {
+                dismissCrosshairPicker()
+            }
+
+        footer.addView(rescanBtn)
+        footer.addView(cancelBtn)
+        card.addView(footer)
+
+        val params =
+            WindowManager.LayoutParams(
+                cardWidth,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.CENTER
+            }
+
+        try {
+            windowManager.addView(card, params)
+            pickerView = card
+        } catch (ex: Exception) {
+            Log.e(TAG, "Failed to display Crosshair picker overlay", ex)
+        }
+    }
+
+    fun dismissCrosshairPicker() {
+        pickerView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        pickerView = null
+    }
+
+    /**
+     * Displays a full-screen translucent region selector with a draggable and resizable box
+     * so the user can capture any game button or icon as a PNG template.
+     */
+    fun showRegionSelectorOverlay() {
+        dismissCrosshairPicker()
+        dismissRegionSelectorOverlay(restorePanel = false)
+        if (!Settings.canDrawOverlays(context)) return
+
+        setTemporarilyHidden(true)
+
+        val selectorView = RegionSelectorView(context)
+        val root =
+            FrameLayout(context).apply {
+                addView(
+                    selectorView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+
+        val hintBanner =
+            TextView(context).apply {
+                text = context.getString(R.string.region_selector_hint)
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(16).toFloat()
+                        setColor(Color.parseColor("#E60D1520"))
+                        setStroke(dp(1), Color.parseColor("#5518FFFF"))
+                    }
+            }
+        root.addView(
+            hintBanner,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                topMargin = dp(44)
+                marginStart = dp(16)
+                marginEnd = dp(16)
+            },
+        )
+
+        val controlsBar =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(24).toFloat()
+                        setColor(Color.parseColor("#EE0D1520"))
+                        setStroke(dp(1), Color.parseColor("#6600E676"))
+                    }
+                elevation = dp(12).toFloat()
+            }
+
+        val cancelBtn =
+            createActionChip(
+                label = context.getString(R.string.action_cancel),
+                bgColor = Color.parseColor("#233348"),
+                textColor = Color.parseColor("#EBF3FF"),
+                horizontalPaddingDp = 14,
+            ) {
+                dismissRegionSelectorOverlay(restorePanel = true)
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = 0
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                minHeight = dp(38)
+            }
+
+        val saveBtn =
+            createActionChip(
+                label = context.getString(R.string.region_selector_save),
+                bgColor = Color.parseColor("#00E676"),
+                textColor = Color.parseColor("#032111"),
+                horizontalPaddingDp = 16,
+            ) {
+                val rect = selectorView.getSelectedScreenRect()
+                dismissRegionSelectorOverlay(restorePanel = false)
+                onRegionSelected(rect)
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(10)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                minHeight = dp(38)
+            }
+
+        controlsBar.addView(cancelBtn)
+        controlsBar.addView(saveBtn)
+
+        root.addView(
+            controlsBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = dp(44)
+            },
+        )
+
+        val params =
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            )
+
+        try {
+            windowManager.addView(root, params)
+            regionSelectorView = root
+        } catch (ex: Exception) {
+            Log.e(TAG, "Failed to display region selector overlay", ex)
+            setTemporarilyHidden(false)
+        }
+    }
+
+    fun dismissRegionSelectorOverlay(restorePanel: Boolean = true) {
+        regionSelectorView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        regionSelectorView = null
+        if (restorePanel) {
+            setTemporarilyHidden(false)
+        }
+    }
+
+    fun destroy() {
+        stateObserverJob?.cancel()
+        stateObserverJob = null
+        dismissCrosshairPicker()
+        dismissRegionSelectorOverlay(restorePanel = false)
+        panelView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        panelView = null
+        panelParams = null
+        statusDotView = null
+        statusTextView = null
+        startPauseButton = null
+        crosshairButton = null
+        uiScope.cancel()
+    }
+
+    private fun observeServiceState() {
+        stateObserverJob?.cancel()
+        stateObserverJob =
+            uiScope.launch {
+                combine(stateFlow, statusInfoFlow, isPausedFlow) { state, info, paused ->
+                    Triple(state, info, paused)
+                }.collect { (state, info, paused) ->
+                    renderPanelState(state, info, paused)
+                }
+            }
+    }
+
+    private fun renderPanelState(
+        state: MonitorState,
+        info: MonitorStatusInfo,
+        paused: Boolean,
+    ) {
+        val dotColor =
+            when {
+                paused -> Color.parseColor("#FFB74D")
+                state == MonitorState.SCANNING -> Color.parseColor("#00E676")
+                state == MonitorState.CLICKED -> Color.parseColor("#18FFFF")
+                state == MonitorState.COOLDOWN -> Color.parseColor("#FFB74D")
+                state == MonitorState.ERROR -> Color.parseColor("#FF5C72")
+                else -> Color.parseColor("#8DA2BC")
+            }
+
+        val label =
+            when {
+                paused -> context.getString(R.string.overlay_status_paused)
+                state == MonitorState.SCANNING -> context.getString(R.string.overlay_status_searching)
+                state == MonitorState.CLICKED -> {
+                    val action = info.lastMatchedAction ?: info.lastRuleName
+                    if (!action.isNullOrBlank()) {
+                        context.getString(R.string.overlay_status_clicked_target, action)
+                    } else {
+                        context.getString(R.string.monitor_state_clicked)
+                    }
+                }
+                state == MonitorState.COOLDOWN -> {
+                    val action = info.lastMatchedAction ?: info.lastRuleName
+                    if (!action.isNullOrBlank()) {
+                        context.getString(R.string.overlay_status_cooldown_target, action)
+                    } else {
+                        context.getString(R.string.monitor_state_cooldown)
+                    }
+                }
+                state == MonitorState.ERROR -> context.getString(R.string.monitor_state_error)
+                else -> context.getString(R.string.monitor_state_idle)
+            }
+
+        statusDotView?.background = circleDrawable(dotColor)
+        statusTextView?.text = label
+        startPauseButton?.text =
+            if (paused) {
+                context.getString(R.string.overlay_btn_start)
+            } else {
+                context.getString(R.string.overlay_btn_pause)
+            }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragBehavior(target: View, params: WindowManager.LayoutParams) {
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var isDragging = false
+
+        target.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (abs(dx) > DRAG_SLOP_PX || abs(dy) > DRAG_SLOP_PX) {
+                        isDragging = true
+                        val (screenW, screenH) = resolveScreenSize()
+                        val maxX = (screenW - target.width).coerceAtLeast(0)
+                        val maxY = (screenH - target.height).coerceAtLeast(0)
+                        params.x = (initialX + dx).coerceIn(0, maxX)
+                        params.y = (initialY + dy).coerceIn(0, maxY)
+                        runCatching { windowManager.updateViewLayout(target, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> isDragging
+                else -> false
+            }
+        }
+    }
+
+    private fun createActionChip(
+        label: String,
+        bgColor: Int,
+        textColor: Int,
+        horizontalPaddingDp: Int = 8,
+        onClick: () -> Unit,
+    ): TextView {
+        return TextView(context).apply {
+            text = label
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            isSingleLine = true
+            minHeight = dp(30)
+            setPadding(dp(horizontalPaddingDp), dp(5), dp(horizontalPaddingDp), dp(5))
+            layoutParams =
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = dp(4)
+                }
+            background =
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(14).toFloat()
+                    setColor(bgColor)
+                }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun circleDrawable(color: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun resolveScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
+        } else {
+            val metrics = DisplayMetrics()
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val TAG = "OverlayManager"
+        private const val DRAG_SLOP_PX = 5
+    }
+}

@@ -1,0 +1,138 @@
+<resources>
+    <string name="app_name">VisionClick</string>
+    <string name="app_subtitle">Умный автокликер без root-прав</string>
+
+    <!-- Accessibility Service -->
+    <string name="accessibility_service_label">VisionClick — Жесты</string>
+    <string name="accessibility_service_description">Позволяет VisionClick выполнять автоматические нажатия с естественной рандомизацией координат и длительности касания по вашим правилам.</string>
+
+    <!-- Foreground Service Notification -->
+    <string name="notification_channel_name">Мониторинг экрана VisionClick</string>
+    <string name="notification_channel_description">Отображает статус активной плавающей панели и службы мониторинга экрана.</string>
+    <string name="notification_title_active">VisionClick активен</string>
+    <string name="notification_text_monitoring">Плавающая панель готова. Активных правил: %1$d</string>
+    <string name="notification_text_paused">Мониторинг на паузе. Активных правил: %1$d</string>
+    <string name="notification_text_state">Статус: %1$s • Активных правил: %2$d</string>
+    <string name="notification_action_stop">Остановить</string>
+
+    <!-- Monitor Engine States -->
+    <string name="monitor_state_idle">Ожидание</string>
+    <string name="monitor_state_scanning">Сканирование</string>
+    <string name="monitor_state_clicked">Клик выполнен</string>
+    <string name="monitor_state_cooldown">Пауза (Cooldown)</string>
+    <string name="monitor_state_error">Ошибка</string>
+    <string name="monitor_detail_clicked">«%1$s» → (%2$d, %3$d)</string>
+    <string name="monitor_detail_cooldown">«%1$s» • пауза %2$d мс</string>
+    <string name="monitor_error_projection_missing">Нет токена захвата экрана MediaProjection</string>
+    <string name="monitor_error_foreground_failed">Не удалось запустить foreground-службу</string>
+    <string name="monitor_error_ocr_failed">Ошибка распознавания текста ML Kit</string>
+    <string name="monitor_error_gesture_failed">Жест нажатия отклонён системой</string>
+
+    <!-- Dashboard Status -->
+    <string name="status_ready">Готов к запуску</string>
+    <string name="status_running">Панель активна</string>
+    <string name="status_setup_required">Требуются разрешения</string>
+    <string name="status_active_rules_count">Активных правил: %1$d из %2$d</string>
+
+    <!-- Permissions Section -->
+    <string name="section_permissions_title">Системные разрешения</string>
+    <string name="section_permissions_progress">%1$d / 2 выдано</string>
+    <string name="permission_overlay_title">Поверх других окон</string>
+    <string name="permission_overlay_desc">Для отображения плавающей панели управления</string>
+    <string name="permission_accessibility_title">Спецвозможности</string>
+    <string name="permission_accessibility_desc">Для эмуляции нажатий без root-прав</string>
+    <string name="permission_status_granted">Выдано</string>
+    <string name="permission_status_required">Не выдано</string>
+    <string name="action_open_settings">Настроить</string>
+    <string name="action_settings_check">Открыть</string>
+
+    <!-- Rules Section -->
+    <string name="section_rules_title">Правила кликов</string>
+    <string name="action_add_rule">Добавить</string>
+    <string name="action_reset_presets">Сбросить</string>
+    <string name="rule_trigger_label">Триггер</string>
+    <string name="rule_trigger_any_screen">Любой экран</string>
+    <string name="rule_action_label">Нажать</string>
+    <string name="rule_cooldown_format">%1$d мс</string>
+    <string name="rule_delete_cd">Удалить правило %1$s</string>
+    <string name="rule_toggle_cd">Переключить правило %1$s</string>
+    <string name="rules_empty_title">Список правил пуст</string>
+    <string name="rules_empty_subtitle">Добавьте правило с текстом-триггером и названием кнопки для автоматического нажатия.</string>
+
+    <!-- Add Rule Dialog -->
+    <string name="dialog_add_rule_title">Новое правило</string>
+    <string name="field_rule_name">Название правила</string>
+    <string name="field_rule_name_placeholder">Например: Поражение → Повтор</string>
+    <string name="field_trigger_text">Текст-триггер (необязательно)</string>
+    <string name="field_trigger_text_placeholder">Например: Поражение или Defeat</string>
+    <string name="field_trigger_text_hint">Оставьте пустым для немедленного поиска кнопки</string>
+    <string name="field_action_text">Текст кнопки для нажатия</string>
+    <string name="field_action_text_placeholder">Например: Повтор или Продолжить</string>
+    <string name="field_cooldown_ms">Пауза после клика (мс)</string>
+    <string name="field_cooldown_hint">Рекомендуется от 500 до 10000 мс</string>
+    <string name="error_field_required">Заполните поле</string>
+    <string name="error_cooldown_invalid">Введите число от 200 до 60000 мс</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="action_save_rule">Сохранить</string>
+
+    <!-- Floating Panel Action & Feedback -->
+    <string name="action_launch_floating_panel">Запустить плавающую панель</string>
+    <string name="action_stop_floating_panel">Остановить плавающую панель</string>
+    <string name="action_test_click">Тест-клик</string>
+    <string name="snackbar_overlay_required">Сначала разрешите показ поверх других окон</string>
+    <string name="snackbar_projection_denied">Захват экрана отменён пользователем</string>
+    <string name="snackbar_panel_started">Плавающая панель запущена</string>
+    <string name="snackbar_panel_stopped">Плавающая панель остановлена</string>
+    <string name="snackbar_accessibility_required">Включите службу VisionClick в Спецвозможностях</string>
+    <string name="snackbar_test_click_sent">Тестовый клик отправлен (%1$d, %2$d) • %3$d мс</string>
+    <string name="snackbar_rule_deleted">Правило «%1$s» удалено</string>
+
+    <!-- Overlay Panel Controls -->
+    <string name="overlay_status_running">Активен</string>
+    <string name="overlay_status_searching">Поиск…</string>
+    <string name="overlay_status_paused">Пауза</string>
+    <string name="overlay_status_clicked_target">Клик: %1$s</string>
+    <string name="overlay_status_cooldown_target">Клик: %1$s</string>
+    <string name="overlay_btn_start">Старт</string>
+    <string name="overlay_btn_pause">Пауза</string>
+    <string name="overlay_btn_resume">Пуск</string>
+    <string name="overlay_btn_crosshair">Прицел</string>
+    <string name="overlay_btn_crosshair_busy">…</string>
+    <string name="overlay_btn_tap">Тап</string>
+    <string name="overlay_btn_close">Закрыть</string>
+    <string name="overlay_btn_close_symbol">✕</string>
+    <string name="overlay_toast_accessibility_missing">Включите VisionClick в Спецвозможностях</string>
+    <string name="overlay_toast_click_dispatched">VisionClick: клик выполнен</string>
+    <string name="overlay_toast_rule_saved">Правило «→ %1$s» добавлено</string>
+    <string name="overlay_toast_frame_unavailable">Не удалось получить кадр экрана</string>
+
+    <!-- Crosshair Picker & Region Selection Overlay -->
+    <string name="crosshair_picker_title">Прицел • Найденный текст</string>
+    <string name="crosshair_picker_subtitle">Найдено элементов: %1$d. Выберите текст или выделите кнопку рамкой.</string>
+    <string name="crosshair_picker_empty">Текст не распознан — выделите кнопку рамкой на экране.</string>
+    <string name="crosshair_picker_add_badge">+ Правило</string>
+    <string name="crosshair_picker_rescan">Обновить</string>
+    <string name="crosshair_select_region_btn">Выделить область на экране</string>
+    <string name="region_selector_hint">Наведите рамку на кнопку и потяните за углы для изменения размера</string>
+    <string name="region_selector_save">Сохранить шаблон</string>
+    <string name="rule_template_label">Шаблон PNG</string>
+    <string name="rule_template_threshold">Совпадение ≥ %1$d%%</string>
+    <string name="rule_template_default_name">Шаблон #%1$d</string>
+    <string name="overlay_toast_template_saved">Шаблон сохранён (%1$d×%2$d px)</string>
+    <string name="overlay_toast_template_failed">Не удалось сохранить шаблон области</string>
+
+    <!-- In-App Updater -->
+    <string name="app_version_format">v%1$s</string>
+    <string name="action_check_updates">Проверить обновления</string>
+    <string name="update_dialog_title">Доступно обновление v%1$s</string>
+    <string name="update_dialog_notes_empty">Исправления ошибок и улучшения стабильности.</string>
+    <string name="update_action_now">Обновить</string>
+    <string name="update_action_later">Позже</string>
+    <string name="update_downloading_percent">Загрузка обновления: %1$d%%</string>
+    <string name="update_downloading_indeterminate">Загрузка обновления…</string>
+    <string name="update_status_up_to_date">Установлена последняя версия (v%1$s)</string>
+    <string name="update_error_network">Не удалось проверить обновления: %1$s</string>
+    <string name="update_error_no_apk">В релизе не найден APK-файл</string>
+    <string name="update_error_download">Ошибка загрузки: %1$s</string>
+    <string name="update_install_permission_needed">Разрешите установку из неизвестных источников для VisionClick</string>
+</resources>

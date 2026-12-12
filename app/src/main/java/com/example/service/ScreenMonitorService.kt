@@ -1,0 +1,937 @@
+package com.example.service
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.IntentCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.data.RuleRepository
+import com.example.model.ClickRule
+import com.example.overlay.OverlayManager
+import com.example.vision.DetectedScreenText
+import com.example.vision.VisionEngine
+import java.io.File
+import java.io.FileOutputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Runtime state published by [ScreenMonitorService] for the main UI and floating overlay.
+ */
+enum class MonitorState {
+    IDLE,
+    SCANNING,
+    CLICKED,
+    COOLDOWN,
+    ERROR,
+}
+
+/**
+ * Additional human-readable diagnostics for the current [MonitorState].
+ */
+data class MonitorStatusInfo(
+    val state: MonitorState = MonitorState.IDLE,
+    val lastRuleName: String? = null,
+    val lastMatchedAction: String? = null,
+    val lastClickX: Int? = null,
+    val lastClickY: Int? = null,
+    val cooldownMs: Long = 0L,
+    val errorMessage: String? = null,
+)
+
+/**
+ * Foreground service (mediaProjection type) capturing the screen via [VirtualDisplay] and
+ * [ImageReader] at half resolution, scanning frames every 800 ms with [VisionEngine],
+ * dispatching randomized taps through [SmartClickAccessibilityService], and hosting
+ * [OverlayManager] for live floating controls and 1-tap Crosshair rule creation.
+ */
+class ScreenMonitorService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val captureLock = Any()
+
+    private lateinit var ruleRepository: RuleRepository
+    private var visionEngine: VisionEngine? = null
+    private var overlayManager: OverlayManager? = null
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var scanJob: Job? = null
+    private var crosshairJob: Job? = null
+
+    @Volatile private var isCrosshairCapturing: Boolean = false
+    @Volatile private var realScreenWidth: Int = 1080
+    @Volatile private var realScreenHeight: Int = 1920
+    @Volatile private var captureWidth: Int = 540
+    @Volatile private var captureHeight: Int = 960
+
+    private val projectionCallback =
+        object : MediaProjection.Callback() {
+            override fun onStop() {
+                Log.i(TAG, "MediaProjection stopped by system")
+                stopSelf()
+            }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                if (width <= 0 || height <= 0) return
+                Log.i(TAG, "Captured content resized to ${width}x${height}")
+                resizeCaptureSurface(width, height)
+            }
+        }
+
+    override fun onCreate() {
+        super.onCreate()
+        ruleRepository = RuleRepository.getInstance(applicationContext)
+        visionEngine = VisionEngine()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PAUSE -> {
+                togglePauseState()
+                return START_STICKY
+            }
+        }
+
+        val resultCode =
+            intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                ?: Activity.RESULT_CANCELED
+        val resultData =
+            intent?.let {
+                IntentCompat.getParcelableExtra(it, EXTRA_RESULT_DATA, Intent::class.java)
+            }
+
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            publishState(
+                state = MonitorState.ERROR,
+                errorMessage = getString(R.string.monitor_error_projection_missing),
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(MonitorState.SCANNING, isPaused = false),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+            )
+        } catch (securityException: SecurityException) {
+            Log.e(TAG, "Failed to start mediaProjection foreground service", securityException)
+            publishState(
+                state = MonitorState.ERROR,
+                errorMessage =
+                    securityException.localizedMessage
+                        ?: getString(R.string.monitor_error_foreground_failed),
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!startScreenCaptureSession(resultCode, resultData)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        _isRunning.value = true
+        _isPaused.value = false
+        publishState(MonitorState.SCANNING)
+
+        if (Settings.canDrawOverlays(this)) {
+            mainHandler.post { attachOverlayManager() }
+        }
+
+        startScanLoop()
+        return START_STICKY
+    }
+
+    private fun attachOverlayManager() {
+        val existing = overlayManager
+        if (existing != null) {
+            if (!existing.isShowing) {
+                existing.show()
+            }
+            return
+        }
+
+        overlayManager =
+            OverlayManager(
+                context = this,
+                stateFlow = stateFlow,
+                statusInfoFlow = statusInfo,
+                isPausedFlow = isPaused,
+                onTogglePause = { togglePauseState() },
+                onRequestCrosshairScan = { runCrosshairCapture() },
+                onWordSelected = { detected -> handleCrosshairWordSelected(detected) },
+                onRegionSelected = { screenRect -> captureAndSaveTemplateRule(screenRect) },
+                onCloseService = { stopSelf() },
+            ).also { manager ->
+                manager.show()
+            }
+    }
+
+    private fun startScreenCaptureSession(resultCode: Int, resultData: Intent): Boolean {
+        releaseCaptureSession()
+
+        val projectionManager =
+            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = projectionManager.getMediaProjection(resultCode, resultData)
+        if (projection == null) {
+            publishState(
+                state = MonitorState.ERROR,
+                errorMessage = getString(R.string.monitor_error_projection_missing),
+            )
+            return false
+        }
+
+        // Android 14+ requires registering MediaProjection.Callback before createVirtualDisplay().
+        projection.registerCallback(projectionCallback, mainHandler)
+        mediaProjection = projection
+
+        val (screenW, screenH, densityDpi) = resolveRealDisplayMetrics()
+        synchronized(captureLock) {
+            realScreenWidth = screenW
+            realScreenHeight = screenH
+            captureWidth = (screenW / CAPTURE_SCALE_FACTOR).coerceAtLeast(1)
+            captureHeight = (screenH / CAPTURE_SCALE_FACTOR).coerceAtLeast(1)
+            val captureDensityDpi = (densityDpi / CAPTURE_SCALE_FACTOR).coerceAtLeast(1)
+
+            val reader =
+                ImageReader.newInstance(
+                    captureWidth,
+                    captureHeight,
+                    PixelFormat.RGBA_8888,
+                    IMAGE_READER_MAX_IMAGES,
+                )
+            imageReader = reader
+
+            virtualDisplay =
+                projection.createVirtualDisplay(
+                    VIRTUAL_DISPLAY_NAME,
+                    captureWidth,
+                    captureHeight,
+                    captureDensityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface,
+                    null,
+                    mainHandler,
+                )
+        }
+
+        Log.i(
+            TAG,
+            "VirtualDisplay active: capture=${captureWidth}x${captureHeight} (real=${realScreenWidth}x${realScreenHeight})",
+        )
+        return true
+    }
+
+    private fun resizeCaptureSurface(newRealWidth: Int, newRealHeight: Int) {
+        synchronized(captureLock) {
+            val display = virtualDisplay ?: return
+            val nextCaptureW = (newRealWidth / CAPTURE_SCALE_FACTOR).coerceAtLeast(1)
+            val nextCaptureH = (newRealHeight / CAPTURE_SCALE_FACTOR).coerceAtLeast(1)
+            if (nextCaptureW == captureWidth && nextCaptureH == captureHeight) return
+
+            val densityDpi = (resources.displayMetrics.densityDpi / CAPTURE_SCALE_FACTOR).coerceAtLeast(1)
+            val oldReader = imageReader
+            val newReader =
+                ImageReader.newInstance(
+                    nextCaptureW,
+                    nextCaptureH,
+                    PixelFormat.RGBA_8888,
+                    IMAGE_READER_MAX_IMAGES,
+                )
+
+            realScreenWidth = newRealWidth
+            realScreenHeight = newRealHeight
+            captureWidth = nextCaptureW
+            captureHeight = nextCaptureH
+            imageReader = newReader
+
+            display.resize(nextCaptureW, nextCaptureH, densityDpi)
+            display.surface = newReader.surface
+            runCatching { oldReader?.close() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveRealDisplayMetrics(): Triple<Int, Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val densityDpi = resources.displayMetrics.densityDpi
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            Triple(bounds.width().coerceAtLeast(1), bounds.height().coerceAtLeast(1), densityDpi)
+        } else {
+            val metrics = DisplayMetrics()
+            wm.defaultDisplay.getRealMetrics(metrics)
+            Triple(
+                metrics.widthPixels.coerceAtLeast(1),
+                metrics.heightPixels.coerceAtLeast(1),
+                densityDpi,
+            )
+        }
+    }
+
+    private fun startScanLoop() {
+        scanJob?.cancel()
+        scanJob =
+            serviceScope.launch {
+                while (isActive) {
+                    val interactiveOverlayOpen = overlayManager?.isInteractiveOverlayOpen == true
+                    if (_isPaused.value || isCrosshairCapturing || interactiveOverlayOpen) {
+                        if (_isPaused.value && _monitorState.value != MonitorState.IDLE) {
+                            publishState(MonitorState.IDLE)
+                        }
+                        delay(PAUSED_POLL_INTERVAL_MS)
+                        continue
+                    }
+
+                    val enabledRules = ruleRepository.getEnabledRules()
+                    if (enabledRules.isEmpty()) {
+                        if (_monitorState.value != MonitorState.IDLE) {
+                            publishState(MonitorState.IDLE)
+                        }
+                        delay(SCAN_INTERVAL_MS)
+                        continue
+                    }
+
+                    if (_monitorState.value != MonitorState.SCANNING) {
+                        publishState(MonitorState.SCANNING)
+                    }
+
+                    val overlayScreenBounds =
+                        withContext(Dispatchers.Main.immediate) {
+                            overlayManager?.getOverlayScreenBounds()
+                        }
+
+                    val frameBitmap = acquireLatestFrameBitmap()
+                    if (frameBitmap == null) {
+                        delay(SCAN_INTERVAL_MS)
+                        continue
+                    }
+
+                    val ignoredBitmapBounds =
+                        overlayScreenBounds?.let { rect ->
+                            VisionEngine.mapScreenRectToBitmapBounds(
+                                screenLeft = rect.left,
+                                screenTop = rect.top,
+                                screenRight = rect.right,
+                                screenBottom = rect.bottom,
+                                captureWidth = captureWidth,
+                                captureHeight = captureHeight,
+                                screenWidth = realScreenWidth,
+                                screenHeight = realScreenHeight,
+                            )
+                        }
+
+                    val extraAccessibilityRegions =
+                        SmartClickAccessibilityService.instance
+                            ?.extractWindowTextRegions()
+                            .orEmpty()
+
+                    val match =
+                        try {
+                            visionEngine?.analyze(
+                                bitmap = frameBitmap,
+                                activeRules = enabledRules,
+                                ignoredBitmapBounds = ignoredBitmapBounds,
+                                extraRegions = extraAccessibilityRegions,
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (ex: Exception) {
+                            Log.e(TAG, "VisionEngine frame analysis failed", ex)
+                            publishState(
+                                state = MonitorState.ERROR,
+                                errorMessage =
+                                    ex.localizedMessage
+                                        ?: getString(R.string.monitor_error_ocr_failed),
+                            )
+                            null
+                        } finally {
+                            if (!frameBitmap.isRecycled) {
+                                frameBitmap.recycle()
+                            }
+                        }
+
+                    if (match != null) {
+                        val (realX, realY) =
+                            VisionEngine.mapToScreenCoordinates(
+                                bitmapX = match.centerX,
+                                bitmapY = match.centerY,
+                                captureWidth = captureWidth,
+                                captureHeight = captureHeight,
+                                screenWidth = realScreenWidth,
+                                screenHeight = realScreenHeight,
+                            )
+
+                        val accessibilityService = SmartClickAccessibilityService.instance
+                        if (accessibilityService == null) {
+                            publishState(
+                                state = MonitorState.ERROR,
+                                lastRuleName = match.rule.name,
+                                lastMatchedAction = match.rule.actionText,
+                                errorMessage = getString(R.string.overlay_toast_accessibility_missing),
+                            )
+                            delay(SCAN_INTERVAL_MS)
+                            continue
+                        }
+
+                        publishState(
+                            state = MonitorState.CLICKED,
+                            lastRuleName = match.rule.name,
+                            lastMatchedAction = match.rule.actionText,
+                            lastClickX = realX.toInt(),
+                            lastClickY = realY.toInt(),
+                            cooldownMs = match.cooldownMs,
+                        )
+
+                        // Temporarily hide overlay only if the click coordinate overlaps the bar.
+                        val needsTemporaryHide =
+                            overlayScreenBounds?.contains(realX.toInt(), realY.toInt()) == true
+                        val dispatched =
+                            if (needsTemporaryHide) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    overlayManager?.setTemporarilyHidden(true)
+                                }
+                                try {
+                                    delay(OVERLAY_TAP_CLEAR_DELAY_MS)
+                                    accessibilityService.performSmartClickAsync(realX, realY)
+                                } finally {
+                                    withContext(Dispatchers.Main.immediate) {
+                                        overlayManager?.setTemporarilyHidden(false)
+                                    }
+                                }
+                            } else {
+                                accessibilityService.performSmartClickAsync(realX, realY)
+                            }
+
+                        if (!dispatched) {
+                            publishState(
+                                state = MonitorState.ERROR,
+                                lastRuleName = match.rule.name,
+                                lastMatchedAction = match.rule.actionText,
+                                errorMessage = getString(R.string.monitor_error_gesture_failed),
+                            )
+                            delay(SCAN_INTERVAL_MS)
+                            continue
+                        }
+
+                        publishState(
+                            state = MonitorState.COOLDOWN,
+                            lastRuleName = match.rule.name,
+                            lastMatchedAction = match.rule.actionText,
+                            lastClickX = realX.toInt(),
+                            lastClickY = realY.toInt(),
+                            cooldownMs = match.cooldownMs,
+                        )
+                        delay(match.cooldownMs.coerceAtLeast(SCAN_INTERVAL_MS))
+                    } else {
+                        delay(SCAN_INTERVAL_MS)
+                    }
+                }
+            }
+    }
+
+    /**
+     * Captures a completely unobstructed frame of the underlying app/game (temporarily hiding
+     * the floating panel), runs ML Kit OCR to discover all readable words/buttons, restores the
+     * floating panel, and opens the 1-tap Crosshair selection sheet.
+     */
+    private fun runCrosshairCapture() {
+        if (isCrosshairCapturing) return
+        crosshairJob?.cancel()
+        crosshairJob =
+            serviceScope.launch {
+                isCrosshairCapturing = true
+                try {
+                    withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.setTemporarilyHidden(true)
+                    }
+
+                    // Allow VirtualDisplay to produce a clean frame without the floating overlay.
+                    delay(CROSSHAIR_HIDE_SETTLE_MS)
+
+                    var bitmap = acquireLatestFrameBitmap()
+                    if (bitmap == null) {
+                        delay(CROSSHAIR_RETRY_DELAY_MS)
+                        bitmap = acquireLatestFrameBitmap()
+                    }
+
+                    if (bitmap == null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            overlayManager?.setTemporarilyHidden(false)
+                            overlayManager?.setCrosshairScanning(false)
+                            Toast.makeText(
+                                this@ScreenMonitorService,
+                                getString(R.string.overlay_toast_frame_unavailable),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        return@launch
+                    }
+
+                    val extraAccessibilityRegions =
+                        SmartClickAccessibilityService.instance
+                            ?.extractWindowTextRegions()
+                            .orEmpty()
+
+                    val detectedTexts =
+                        try {
+                            visionEngine?.detectScreenTexts(
+                                bitmap = bitmap,
+                                extraRegions = extraAccessibilityRegions,
+                            ) ?: emptyList()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (ex: Exception) {
+                            Log.e(TAG, "Crosshair OCR scan failed", ex)
+                            emptyList()
+                        } finally {
+                            if (!bitmap.isRecycled) {
+                                bitmap.recycle()
+                            }
+                        }
+
+                    withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.setTemporarilyHidden(false)
+                        overlayManager?.showCrosshairPicker(detectedTexts)
+                    }
+                } finally {
+                    isCrosshairCapturing = false
+                    withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.setTemporarilyHidden(false)
+                        overlayManager?.setCrosshairScanning(false)
+                    }
+                }
+            }
+    }
+
+    private fun handleCrosshairWordSelected(selected: DetectedScreenText) {
+        val actionWord = selected.text.trim()
+        if (actionWord.isEmpty()) return
+
+        ruleRepository.addRule(
+            name = "→ $actionWord",
+            triggerText = "",
+            actionText = actionWord,
+            cooldownMs = ClickRule.DEFAULT_COOLDOWN_MS,
+            isEnabled = true,
+        )
+
+        if (!_isPaused.value) {
+            publishState(MonitorState.SCANNING)
+        } else {
+            updateNotification(_monitorState.value, isPaused = true)
+        }
+
+        mainHandler.post {
+            Toast.makeText(
+                this,
+                getString(R.string.overlay_toast_rule_saved, actionWord),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    /**
+     * Captures an unobstructed 1:1 native screen frame, crops [screenRect], compresses it to a PNG
+     * inside `filesDir/templates/`, and registers a new template-matching [ClickRule].
+     */
+    private fun captureAndSaveTemplateRule(screenRect: Rect) {
+        if (isCrosshairCapturing) return
+        crosshairJob?.cancel()
+        crosshairJob =
+            serviceScope.launch {
+                isCrosshairCapturing = true
+                try {
+                    withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.setTemporarilyHidden(true)
+                    }
+
+                    delay(CROSSHAIR_HIDE_SETTLE_MS)
+
+                    var frameBitmap = acquireLatestFrameBitmap()
+                    if (frameBitmap == null) {
+                        delay(CROSSHAIR_RETRY_DELAY_MS)
+                        frameBitmap = acquireLatestFrameBitmap()
+                    }
+
+                    if (frameBitmap == null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            Toast.makeText(
+                                this@ScreenMonitorService,
+                                getString(R.string.overlay_toast_frame_unavailable),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        return@launch
+                    }
+
+                    val savedInfo: Triple<File, Int, Int>? =
+                        try {
+                            val scaleX = frameBitmap.width.toFloat() / realScreenWidth.coerceAtLeast(1).toFloat()
+                            val scaleY = frameBitmap.height.toFloat() / realScreenHeight.coerceAtLeast(1).toFloat()
+                            val left = (screenRect.left * scaleX).toInt().coerceIn(0, frameBitmap.width - 1)
+                            val top = (screenRect.top * scaleY).toInt().coerceIn(0, frameBitmap.height - 1)
+                            val right = (screenRect.right * scaleX).toInt().coerceIn(left + 1, frameBitmap.width)
+                            val bottom = (screenRect.bottom * scaleY).toInt().coerceIn(top + 1, frameBitmap.height)
+                            val cropW = right - left
+                            val cropH = bottom - top
+
+                            if (cropW < 8 || cropH < 8) {
+                                null
+                            } else {
+                                val cropped = Bitmap.createBitmap(frameBitmap, left, top, cropW, cropH)
+                                try {
+                                    val templatesDir =
+                                        File(filesDir, RuleRepository.TEMPLATES_DIR_NAME).apply { mkdirs() }
+                                    val pngFile = File(templatesDir, "tpl_${System.currentTimeMillis()}.png")
+                                    FileOutputStream(pngFile).use { fos ->
+                                        cropped.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                                        fos.flush()
+                                    }
+                                    Triple(pngFile, cropW, cropH)
+                                } finally {
+                                    if (!cropped.isRecycled) {
+                                        cropped.recycle()
+                                    }
+                                }
+                            }
+                        } catch (ex: Exception) {
+                            Log.e(TAG, "Failed to crop and save PNG template", ex)
+                            null
+                        } finally {
+                            if (!frameBitmap.isRecycled) {
+                                frameBitmap.recycle()
+                            }
+                        }
+
+                    if (savedInfo == null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            Toast.makeText(
+                                this@ScreenMonitorService,
+                                getString(R.string.overlay_toast_template_failed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        return@launch
+                    }
+
+                    val (pngFile, cropW, cropH) = savedInfo
+                    val nextTemplateNumber =
+                        ruleRepository.getRules().count { it.isTemplateRule } + 1
+                    val ruleName = getString(R.string.rule_template_default_name, nextTemplateNumber)
+
+                    ruleRepository.addTemplateRule(
+                        name = ruleName,
+                        templatePath = pngFile.absolutePath,
+                        matchThreshold = ClickRule.DEFAULT_MATCH_THRESHOLD,
+                        cooldownMs = ClickRule.DEFAULT_COOLDOWN_MS,
+                    )
+
+                    if (!_isPaused.value) {
+                        publishState(MonitorState.SCANNING)
+                    } else {
+                        updateNotification(_monitorState.value, isPaused = true)
+                    }
+
+                    withContext(Dispatchers.Main.immediate) {
+                        Toast.makeText(
+                            this@ScreenMonitorService,
+                            getString(R.string.overlay_toast_template_saved, cropW, cropH),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } finally {
+                    isCrosshairCapturing = false
+                    withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.setTemporarilyHidden(false)
+                    }
+                }
+            }
+    }
+
+    /**
+     * Pulls the freshest frame from [imageReader], copies RGBA_8888 bytes into a tightly cropped
+     * [Bitmap], and immediately closes the [Image] and recycles any padded buffer bitmap.
+     */
+    private fun acquireLatestFrameBitmap(): Bitmap? {
+        val image: Image =
+            synchronized(captureLock) {
+                val reader = imageReader ?: return null
+                try {
+                    reader.acquireLatestImage()
+                } catch (ex: IllegalStateException) {
+                    Log.w(TAG, "ImageReader busy while acquiring latest image", ex)
+                    null
+                }
+            } ?: return null
+
+        return try {
+            val plane = image.planes.firstOrNull() ?: return null
+            val buffer = plane.buffer ?: return null
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val width = image.width
+            val height = image.height
+            if (pixelStride <= 0 || width <= 0 || height <= 0) return null
+
+            val rowPadding = rowStride - pixelStride * width
+            val paddedWidth = width + (rowPadding / pixelStride)
+
+            val paddedBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            buffer.rewind()
+            paddedBitmap.copyPixelsFromBuffer(buffer)
+
+            if (paddedWidth == width) {
+                paddedBitmap
+            } else {
+                try {
+                    Bitmap.createBitmap(paddedBitmap, 0, 0, width, height)
+                } finally {
+                    if (!paddedBitmap.isRecycled) {
+                        paddedBitmap.recycle()
+                    }
+                }
+            }
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun publishState(
+        state: MonitorState,
+        lastRuleName: String? = _statusInfo.value.lastRuleName,
+        lastMatchedAction: String? = _statusInfo.value.lastMatchedAction,
+        lastClickX: Int? = _statusInfo.value.lastClickX,
+        lastClickY: Int? = _statusInfo.value.lastClickY,
+        cooldownMs: Long = if (state == MonitorState.COOLDOWN) _statusInfo.value.cooldownMs else 0L,
+        errorMessage: String? = null,
+    ) {
+        _monitorState.value = state
+        _statusInfo.value =
+            MonitorStatusInfo(
+                state = state,
+                lastRuleName = lastRuleName,
+                lastMatchedAction = lastMatchedAction,
+                lastClickX = lastClickX,
+                lastClickY = lastClickY,
+                cooldownMs = cooldownMs,
+                errorMessage = errorMessage,
+            )
+        mainHandler.post {
+            if (_isRunning.value) {
+                updateNotification(state = state, isPaused = _isPaused.value)
+            }
+        }
+    }
+
+    private fun togglePauseState() {
+        val nextPaused = !_isPaused.value
+        _isPaused.value = nextPaused
+        val nextState = if (nextPaused) MonitorState.IDLE else MonitorState.SCANNING
+        publishState(nextState)
+    }
+
+    private fun updateNotification(state: MonitorState, isPaused: Boolean) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification(state, isPaused))
+    }
+
+    private fun createNotificationChannel() {
+        val channel =
+            NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                getString(R.string.notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = getString(R.string.notification_channel_description)
+                setShowBadge(false)
+            }
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(state: MonitorState, isPaused: Boolean): Notification {
+        val openAppIntent =
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        val openAppPendingIntent =
+            PendingIntent.getActivity(
+                this,
+                REQUEST_CODE_OPEN_APP,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+        val stopIntent =
+            Intent(this, ScreenMonitorService::class.java).apply { action = ACTION_STOP }
+        val stopPendingIntent =
+            PendingIntent.getService(
+                this,
+                REQUEST_CODE_STOP,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+        val activeRulesCount = ruleRepository.getEnabledRules().size
+        val stateLabel =
+            if (isPaused) {
+                getString(R.string.overlay_status_paused)
+            } else {
+                stateLabelFor(state)
+            }
+        val contentText =
+            getString(R.string.notification_text_state, stateLabel, activeRulesCount)
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(getString(R.string.notification_title_active))
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(openAppPendingIntent)
+            .addAction(0, getString(R.string.notification_action_stop), stopPendingIntent)
+            .build()
+    }
+
+    private fun stateLabelFor(state: MonitorState): String =
+        when (state) {
+            MonitorState.IDLE -> getString(R.string.monitor_state_idle)
+            MonitorState.SCANNING -> getString(R.string.monitor_state_scanning)
+            MonitorState.CLICKED -> getString(R.string.monitor_state_clicked)
+            MonitorState.COOLDOWN -> getString(R.string.monitor_state_cooldown)
+            MonitorState.ERROR -> getString(R.string.monitor_state_error)
+        }
+
+    private fun releaseCaptureSession() {
+        scanJob?.cancel()
+        scanJob = null
+        crosshairJob?.cancel()
+        crosshairJob = null
+        synchronized(captureLock) {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+            runCatching { imageReader?.close() }
+            imageReader = null
+        }
+        runCatching { mediaProjection?.unregisterCallback(projectionCallback) }
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        releaseCaptureSession()
+        overlayManager?.destroy()
+        overlayManager = null
+        runCatching { visionEngine?.close() }
+        visionEngine = null
+        serviceScope.cancel()
+        _isRunning.value = false
+        _isPaused.value = false
+        _monitorState.value = MonitorState.IDLE
+        _statusInfo.value = MonitorStatusInfo(state = MonitorState.IDLE)
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "ScreenMonitorService"
+        private const val VIRTUAL_DISPLAY_NAME = "VisionClickCapture"
+        private const val CAPTURE_SCALE_FACTOR = 1
+        private const val IMAGE_READER_MAX_IMAGES = 2
+        private const val SCAN_INTERVAL_MS = 800L
+        private const val PAUSED_POLL_INTERVAL_MS = 350L
+        private const val CROSSHAIR_HIDE_SETTLE_MS = 140L
+        private const val CROSSHAIR_RETRY_DELAY_MS = 120L
+        private const val OVERLAY_TAP_CLEAR_DELAY_MS = 45L
+
+        private const val NOTIFICATION_CHANNEL_ID = "smart_clicker_monitor_channel"
+        private const val NOTIFICATION_ID = 4101
+        private const val REQUEST_CODE_OPEN_APP = 100
+        private const val REQUEST_CODE_STOP = 101
+
+        const val ACTION_START = "com.example.action.START_MONITOR"
+        const val ACTION_STOP = "com.example.action.STOP_MONITOR"
+        const val ACTION_TOGGLE_PAUSE = "com.example.action.TOGGLE_PAUSE"
+
+        private const val EXTRA_RESULT_CODE = "extra_projection_result_code"
+        private const val EXTRA_RESULT_DATA = "extra_projection_result_data"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _isPaused = MutableStateFlow(false)
+        val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
+
+        private val _monitorState = MutableStateFlow(MonitorState.IDLE)
+        val stateFlow: StateFlow<MonitorState> = _monitorState.asStateFlow()
+        val monitorState: StateFlow<MonitorState> = stateFlow
+
+        private val _statusInfo = MutableStateFlow(MonitorStatusInfo())
+        val statusInfo: StateFlow<MonitorStatusInfo> = _statusInfo.asStateFlow()
+
+        fun createStartIntent(context: Context, resultCode: Int, data: Intent): Intent {
+            return Intent(context, ScreenMonitorService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_RESULT_DATA, data)
+            }
+        }
+
+        fun createStopIntent(context: Context): Intent {
+            return Intent(context, ScreenMonitorService::class.java).apply {
+                action = ACTION_STOP
+            }
+        }
+    }
+}

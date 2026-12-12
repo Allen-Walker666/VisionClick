@@ -1,0 +1,108 @@
+name: Build & Release VisionClick APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Signed VisionClick APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+          cache: "gradle"
+
+      - name: Resolve app version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          else
+            APP_VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+            VERSION_TAG="v${APP_VERSION:-1.0.0}"
+          fi
+          echo "tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=VisionClick-${VERSION_TAG}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare deterministic signing keystore
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            echo "build_type=release" >> "$GITHUB_OUTPUT"
+            echo "Using custom release keystore from GitHub Secrets."
+          else
+            if [ ! -f debug.keystore ]; then
+              if [ -f debug.keystore.base64 ]; then
+                base64 -d debug.keystore.base64 > debug.keystore
+                echo "Restored permanent deterministic keystore from debug.keystore.base64."
+              else
+                keytool -genkeypair -v \
+                  -keystore debug.keystore \
+                  -storepass android \
+                  -alias androiddebugkey \
+                  -keypass android \
+                  -keyalg RSA \
+                  -keysize 2048 \
+                  -validity 10000 \
+                  -dname "CN=VisionClick,OU=Mobile,O=VisionClick,L=Default,ST=Default,C=RU"
+                echo "Generated fallback keystore with fixed parameters."
+              fi
+            fi
+            echo "build_type=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Signed APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p dist
+          if [ "${{ steps.signing.outputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease
+            APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          else
+            ./gradlew assembleDebug
+            APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          fi
+          cp "$APK_SRC" "dist/${{ steps.version.outputs.apk_name }}"
+          ls -lh "dist/${{ steps.version.outputs.apk_name }}"
+
+      - name: Upload VisionClick APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VisionClick-${{ steps.version.outputs.tag }}
+          path: dist/${{ steps.version.outputs.apk_name }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: VisionClick ${{ steps.version.outputs.tag }}
+          files: dist/${{ steps.version.outputs.apk_name }}
+          generate_release_notes: true

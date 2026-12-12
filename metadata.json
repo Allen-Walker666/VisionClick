@@ -1,0 +1,6 @@
+{
+  "name": "VisionClick",
+  "description": "VisionClick — умный нативный автокликер без root-прав на базе MediaProjection, Google ML Kit OCR и AccessibilityService с плавающей панелью и режимом «Прицел».",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
