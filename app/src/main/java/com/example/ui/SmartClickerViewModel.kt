@@ -185,6 +185,14 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
         repository.toggleRule(ruleId, enabled)
     }
 
+    fun updateRule(updatedRule: ClickRule) {
+        repository.updateRule(updatedRule)
+    }
+
+    fun updateRuleThreshold(ruleId: String, matchThreshold: Float) {
+        repository.updateRuleThreshold(ruleId, matchThreshold)
+    }
+
     fun deleteRule(ruleId: String) {
         repository.deleteRule(ruleId)
     }

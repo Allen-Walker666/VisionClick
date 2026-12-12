@@ -57,7 +57,11 @@ class OverlayManager(
 
     private var stateObserverJob: Job? = null
     private var panelView: View? = null
+    private var expandedBarView: View? = null
+    private var collapsedBubbleView: FrameLayout? = null
+    private var collapsedDotView: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
+    private var isCollapsed: Boolean = false
 
     private var statusDotView: View? = null
     private var statusTextView: TextView? = null
@@ -88,7 +92,9 @@ class OverlayManager(
             return
         }
 
-        val root =
+        val container = FrameLayout(context)
+
+        val expandedBar =
             LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -120,7 +126,7 @@ class OverlayManager(
                 maxLines = 1
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(86)
+                maxWidth = dp(126)
                 setPadding(0, 0, dp(4), 0)
             }
         statusTextView = statusLabel
@@ -150,6 +156,18 @@ class OverlayManager(
             }
         crosshairButton = aimBtn
 
+        val collapseBtn =
+            createActionChip(
+                label = context.getString(R.string.overlay_btn_collapse_symbol),
+                bgColor = Color.parseColor("#1C2A3B"),
+                textColor = Color.parseColor("#B5CBE6"),
+                horizontalPaddingDp = 8,
+            ) {
+                setCollapsed(true)
+            }.apply {
+                contentDescription = context.getString(R.string.overlay_btn_collapse)
+            }
+
         val closeBtn =
             createActionChip(
                 label = context.getString(R.string.overlay_btn_close_symbol),
@@ -158,16 +176,63 @@ class OverlayManager(
                 horizontalPaddingDp = 8,
             ) {
                 dismissCrosshairPicker()
+                dismissRegionSelectorOverlay(restorePanel = false)
                 onCloseService()
             }.apply {
                 contentDescription = context.getString(R.string.overlay_btn_close)
             }
 
-        root.addView(dot)
-        root.addView(statusLabel)
-        root.addView(pauseBtn)
-        root.addView(aimBtn)
-        root.addView(closeBtn)
+        expandedBar.addView(dot)
+        expandedBar.addView(statusLabel)
+        expandedBar.addView(pauseBtn)
+        expandedBar.addView(aimBtn)
+        expandedBar.addView(collapseBtn)
+        expandedBar.addView(closeBtn)
+
+        val bubbleSize = dp(44)
+        val bubbleDot =
+            View(context).apply {
+                layoutParams =
+                    FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP or Gravity.END).apply {
+                        topMargin = dp(6)
+                        marginEnd = dp(6)
+                    }
+                background = circleDrawable(Color.parseColor("#00E676"))
+            }
+        collapsedDotView = bubbleDot
+
+        val bubbleGlyph =
+            TextView(context).apply {
+                text = "V"
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                layoutParams =
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    )
+            }
+
+        val collapsedBubble =
+            FrameLayout(context).apply {
+                layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize)
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#E60D1520"))
+                        setStroke(dp(2), Color.parseColor("#AA00E676"))
+                    }
+                elevation = dp(10).toFloat()
+                contentDescription = context.getString(R.string.overlay_btn_expand)
+                visibility = View.GONE
+                addView(bubbleGlyph)
+                addView(bubbleDot)
+            }
+
+        container.addView(expandedBar)
+        container.addView(collapsedBubble)
 
         val params =
             WindowManager.LayoutParams(
@@ -183,12 +248,21 @@ class OverlayManager(
                 y = dp(110)
             }
 
-        attachDragBehavior(root, params)
+        attachDragBehavior(target = expandedBar, windowRoot = container, params = params)
+        attachDragBehavior(
+            target = collapsedBubble,
+            windowRoot = container,
+            params = params,
+            onTap = { setCollapsed(false) },
+        )
 
         try {
-            windowManager.addView(root, params)
-            panelView = root
+            windowManager.addView(container, params)
+            panelView = container
+            expandedBarView = expandedBar
+            collapsedBubbleView = collapsedBubble
             panelParams = params
+            isCollapsed = false
             observeServiceState()
         } catch (ex: Exception) {
             Log.e(TAG, "Failed to attach floating overlay panel", ex)
@@ -196,14 +270,48 @@ class OverlayManager(
     }
 
     /**
+     * Collapses the floating bar into a compact 44dp circular icon (or expands it back),
+     * preventing the panel from blocking bottom game buttons such as "Продолжить" or "Повтор".
+     */
+    fun setCollapsed(collapsed: Boolean) {
+        if (isCollapsed == collapsed) return
+        isCollapsed = collapsed
+        expandedBarView?.visibility = if (collapsed) View.GONE else View.VISIBLE
+        collapsedBubbleView?.visibility = if (collapsed) View.VISIBLE else View.GONE
+
+        val root = panelView ?: return
+        val params = panelParams ?: return
+        runCatching { windowManager.updateViewLayout(root, params) }
+        if (!collapsed) {
+            root.post { clampPanelWithinScreen() }
+        }
+    }
+
+    private fun clampPanelWithinScreen() {
+        val root = panelView ?: return
+        val params = panelParams ?: return
+        val (screenW, screenH) = resolveScreenSize()
+        val maxX = (screenW - root.width).coerceAtLeast(0)
+        val maxY = (screenH - root.height).coerceAtLeast(0)
+        val clampedX = params.x.coerceIn(0, maxX)
+        val clampedY = params.y.coerceIn(0, maxY)
+        if (clampedX != params.x || clampedY != params.y) {
+            params.x = clampedX
+            params.y = clampedY
+            runCatching { windowManager.updateViewLayout(root, params) }
+        }
+    }
+
+    /**
      * Temporarily hides or restores the overlay views without detaching them from [WindowManager],
-     * preventing the floating bar from occluding underlying game UI during frame capture or clicks.
+     * preventing the floating bar or region selector from leaking into captured game frames or clicks.
      */
     fun setTemporarilyHidden(hidden: Boolean) {
         val targetVisibility = if (hidden) View.INVISIBLE else View.VISIBLE
         panelView?.visibility = targetVisibility
         if (hidden) {
             pickerView?.visibility = View.INVISIBLE
+            regionSelectorView?.visibility = View.INVISIBLE
         }
     }
 
@@ -546,7 +654,8 @@ class OverlayManager(
                 horizontalPaddingDp = 16,
             ) {
                 val rect = selectorView.getSelectedScreenRect()
-                dismissRegionSelectorOverlay(restorePanel = false)
+                // Hide both the floating bar and the selection overlay BEFORE the 100ms capture delay.
+                setTemporarilyHidden(true)
                 onRegionSelected(rect)
             }.apply {
                 (layoutParams as LinearLayout.LayoutParams).marginStart = dp(10)
@@ -606,7 +715,11 @@ class OverlayManager(
             runCatching { windowManager.removeView(view) }
         }
         panelView = null
+        expandedBarView = null
+        collapsedBubbleView = null
+        collapsedDotView = null
         panelParams = null
+        isCollapsed = false
         statusDotView = null
         statusTextView = null
         startPauseButton = null
@@ -641,31 +754,41 @@ class OverlayManager(
                 else -> Color.parseColor("#8DA2BC")
             }
 
+        val ruleTitle =
+            info.lastRuleName?.takeIf { it.isNotBlank() }
+                ?: info.lastMatchedAction?.takeIf { it.isNotBlank() }
+
         val label =
             when {
                 paused -> context.getString(R.string.overlay_status_paused)
-                state == MonitorState.SCANNING -> context.getString(R.string.overlay_status_searching)
-                state == MonitorState.CLICKED -> {
-                    val action = info.lastMatchedAction ?: info.lastRuleName
-                    if (!action.isNullOrBlank()) {
-                        context.getString(R.string.overlay_status_clicked_target, action)
+                state == MonitorState.SCANNING ->
+                    if (info.activeRulesCount > 0) {
+                        context.getString(
+                            R.string.overlay_status_searching_count,
+                            info.activeRulesCount,
+                        )
+                    } else {
+                        context.getString(R.string.overlay_status_searching)
+                    }
+                state == MonitorState.CLICKED ->
+                    if (ruleTitle != null) {
+                        context.getString(R.string.overlay_status_clicked_target, ruleTitle)
                     } else {
                         context.getString(R.string.monitor_state_clicked)
                     }
-                }
-                state == MonitorState.COOLDOWN -> {
-                    val action = info.lastMatchedAction ?: info.lastRuleName
-                    if (!action.isNullOrBlank()) {
-                        context.getString(R.string.overlay_status_cooldown_target, action)
+                state == MonitorState.COOLDOWN ->
+                    if (ruleTitle != null) {
+                        context.getString(R.string.overlay_status_cooldown_target, ruleTitle)
                     } else {
                         context.getString(R.string.monitor_state_cooldown)
                     }
-                }
                 state == MonitorState.ERROR -> context.getString(R.string.monitor_state_error)
                 else -> context.getString(R.string.monitor_state_idle)
             }
 
         statusDotView?.background = circleDrawable(dotColor)
+        collapsedDotView?.background = circleDrawable(dotColor)
+        (collapsedBubbleView?.background as? GradientDrawable)?.setStroke(dp(2), dotColor)
         statusTextView?.text = label
         startPauseButton?.text =
             if (paused) {
@@ -676,7 +799,12 @@ class OverlayManager(
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragBehavior(target: View, params: WindowManager.LayoutParams) {
+    private fun attachDragBehavior(
+        target: View,
+        windowRoot: View,
+        params: WindowManager.LayoutParams,
+        onTap: (() -> Unit)? = null,
+    ) {
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -699,15 +827,22 @@ class OverlayManager(
                     if (abs(dx) > DRAG_SLOP_PX || abs(dy) > DRAG_SLOP_PX) {
                         isDragging = true
                         val (screenW, screenH) = resolveScreenSize()
-                        val maxX = (screenW - target.width).coerceAtLeast(0)
-                        val maxY = (screenH - target.height).coerceAtLeast(0)
+                        val maxX = (screenW - windowRoot.width).coerceAtLeast(0)
+                        val maxY = (screenH - windowRoot.height).coerceAtLeast(0)
                         params.x = (initialX + dx).coerceIn(0, maxX)
                         params.y = (initialY + dy).coerceIn(0, maxY)
-                        runCatching { windowManager.updateViewLayout(target, params) }
+                        runCatching { windowManager.updateViewLayout(windowRoot, params) }
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> isDragging
+                MotionEvent.ACTION_UP -> {
+                    if (!isDragging && onTap != null) {
+                        onTap()
+                        true
+                    } else {
+                        isDragging
+                    }
+                }
                 else -> false
             }
         }

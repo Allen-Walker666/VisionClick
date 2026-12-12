@@ -254,9 +254,120 @@ class VisionEngineTest {
                 templateWidth = tplW,
                 templateHeight = tplH,
                 stepPx = 4,
-                threshold = 0.80f,
+                threshold = 0.68f,
                 ignoredBounds = PixelBounds(left = 0, top = 0, right = 50, bottom = 50),
             )
         assertNull(ignored)
     }
+
+    @Test
+    fun `evaluateRulesInOrder checks every enabled rule top-to-bottom across mixed template and text rules`() =
+        kotlinx.coroutines.test.runTest {
+            val evaluatedIds = mutableListOf<String>()
+            val rules =
+                listOf(
+                    ClickRule(
+                        id = "tpl_miss",
+                        name = "Шаблон #1",
+                        templatePath = "/tmp/tpl1.png",
+                        isEnabled = true,
+                    ),
+                    ClickRule(
+                        id = "disabled_rule",
+                        name = "Отключено",
+                        actionText = "Повтор",
+                        isEnabled = false,
+                    ),
+                    ClickRule(
+                        id = "text_miss",
+                        name = "Победа → Продолжить",
+                        triggerText = "Победа",
+                        actionText = "Продолжить",
+                        isEnabled = true,
+                    ),
+                    ClickRule(
+                        id = "tpl_hit",
+                        name = "Шаблон #2",
+                        templatePath = "/tmp/tpl2.png",
+                        cooldownMs = 2200L,
+                        isEnabled = true,
+                    ),
+                    ClickRule(
+                        id = "text_after_hit",
+                        name = "Повтор",
+                        actionText = "Повтор",
+                        isEnabled = true,
+                    ),
+                )
+
+            val match =
+                VisionEngine.evaluateRulesInOrder(
+                    rules = rules,
+                    fastTextRegions = emptyList(),
+                    loadFullTextRegions = {
+                        listOf(RecognizedTextRegion("Повтор", 100, 500, 220, 560, isLine = true))
+                    },
+                    findTemplateMatch = { rule ->
+                        evaluatedIds.add(rule.id)
+                        if (rule.id == "tpl_hit") {
+                            com.example.vision.TemplateMatchResult(
+                                centerX = 320f,
+                                centerY = 640f,
+                                similarity = 0.74f,
+                            )
+                        } else {
+                            null
+                        }
+                    },
+                )
+
+            assertNotNull(match)
+            assertEquals("tpl_hit", match!!.rule.id)
+            assertEquals("Шаблон #2", match.rule.name)
+            assertEquals(320f, match.centerX, 0.01f)
+            assertEquals(640f, match.centerY, 0.01f)
+            assertEquals(2200L, match.cooldownMs)
+            assertEquals(listOf("tpl_miss", "tpl_hit"), evaluatedIds)
+        }
+
+    @Test
+    fun `evaluateRulesInOrder falls through missed template rules to match a subsequent text rule`() =
+        kotlinx.coroutines.test.runTest {
+            val rules =
+                listOf(
+                    ClickRule(
+                        id = "tpl_miss",
+                        name = "Шаблон #1",
+                        templatePath = "/tmp/missing.png",
+                        isEnabled = true,
+                    ),
+                    ClickRule(
+                        id = "text_hit",
+                        name = "Поражение → Повтор",
+                        triggerText = "Поражение",
+                        actionText = "Повтор",
+                        cooldownMs = 3100L,
+                        isEnabled = true,
+                    ),
+                )
+
+            val match =
+                VisionEngine.evaluateRulesInOrder(
+                    rules = rules,
+                    fastTextRegions = emptyList(),
+                    loadFullTextRegions = {
+                        listOf(
+                            RecognizedTextRegion("Поражение", 80, 120, 280, 180, isLine = true),
+                            RecognizedTextRegion("Повтор", 120, 700, 320, 760, isLine = true),
+                        )
+                    },
+                    findTemplateMatch = { null },
+                )
+
+            assertNotNull(match)
+            assertEquals("text_hit", match!!.rule.id)
+            assertEquals(220f, match.centerX, 0.01f)
+            assertEquals(730f, match.centerY, 0.01f)
+            assertEquals(0.68f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
+        }
 }

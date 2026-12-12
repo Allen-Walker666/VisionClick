@@ -59,14 +59,19 @@ class ExampleRobolectricTest {
             repo.addTemplateRule(
                 name = "Кнопка Повтор",
                 templatePath = dummyTemplate.absolutePath,
-                matchThreshold = 0.85f,
                 cooldownMs = 2500L,
             )
 
         val stored = repo.getRules().first { it.id == templateRule.id }
         assertTrue(stored.isTemplateRule)
         assertEquals(dummyTemplate.absolutePath, stored.templatePath)
-        assertEquals(0.85f, stored.matchThreshold, 0.001f)
+        assertEquals(0.68f, stored.matchThreshold, 0.001f)
+
+        repo.updateRuleThreshold(templateRule.id, 0.99f)
+        assertEquals(0.95f, repo.getRules().first { it.id == templateRule.id }.matchThreshold, 0.001f)
+
+        repo.updateRuleThreshold(templateRule.id, 0.30f)
+        assertEquals(0.50f, repo.getRules().first { it.id == templateRule.id }.matchThreshold, 0.001f)
 
         repo.deleteRule(templateRule.id)
         assertFalse(dummyTemplate.exists())

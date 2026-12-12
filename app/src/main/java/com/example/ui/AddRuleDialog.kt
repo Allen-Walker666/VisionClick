@@ -185,7 +185,11 @@ fun AddRuleDialog(
                 onClick = {
                     attemptedSubmit = true
                     val cooldown = parsedCooldown
-                    if (isActionValid && isCooldownValid && cooldown != null) {
+                    if (
+                        isActionValid &&
+                            cooldown != null &&
+                            cooldown in ClickRule.MIN_COOLDOWN_MS..ClickRule.MAX_COOLDOWN_MS
+                    ) {
                         val trimmedTrigger = triggerText.trim()
                         val trimmedAction = actionText.trim()
                         val effectiveName =

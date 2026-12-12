@@ -55,6 +55,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -64,7 +66,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -100,6 +105,8 @@ fun SmartClickerScreen(
     onDismissAddDialog: () -> Unit,
     onSaveNewRule: (name: String, triggerText: String, actionText: String, cooldownMs: Long) -> Unit,
     onToggleRule: (ruleId: String, enabled: Boolean) -> Unit,
+    onUpdateRule: (ClickRule) -> Unit,
+    onUpdateRuleThreshold: (ruleId: String, threshold: Float) -> Unit,
     onDeleteRule: (ClickRule) -> Unit,
     onResetPresets: () -> Unit,
     onToggleFloatingPanel: () -> Unit,
@@ -108,6 +115,7 @@ fun SmartClickerScreen(
     onConfirmUpdateDownload: () -> Unit,
     onDismissUpdateDialog: () -> Unit,
 ) {
+    var editingRule by remember { mutableStateOf<ClickRule?>(null) }
     val bgGlowPrimary = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
     val bgGlowSecondary = MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f)
 
@@ -178,6 +186,10 @@ fun SmartClickerScreen(
                         ClickRuleCard(
                             rule = rule,
                             onToggle = { enabled -> onToggleRule(rule.id, enabled) },
+                            onEdit = { editingRule = rule },
+                            onThresholdChange = { threshold ->
+                                onUpdateRuleThreshold(rule.id, threshold)
+                            },
                             onDelete = { onDeleteRule(rule) },
                         )
                     }
@@ -194,6 +206,17 @@ fun SmartClickerScreen(
         AddRuleDialog(
             onDismiss = onDismissAddDialog,
             onSaveRule = onSaveNewRule,
+        )
+    }
+
+    editingRule?.let { ruleToEdit ->
+        EditRuleDialog(
+            rule = ruleToEdit,
+            onDismiss = { editingRule = null },
+            onSaveRule = { updated ->
+                onUpdateRule(updated)
+                editingRule = null
+            },
         )
     }
 
@@ -733,6 +756,8 @@ private fun RulesSectionHeader(
 private fun ClickRuleCard(
     rule: ClickRule,
     onToggle: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onThresholdChange: (Float) -> Unit,
     onDelete: () -> Unit,
 ) {
     val cardAlpha by
@@ -783,6 +808,18 @@ private fun ClickRuleCard(
                         modifier = Modifier.testTag("rule_switch_${rule.id}"),
                     )
                     IconButton(
+                        onClick = onEdit,
+                        modifier =
+                            Modifier.minimumInteractiveComponentSize()
+                                .testTag("rule_edit_${rule.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = stringResource(R.string.rule_edit_cd, rule.name),
+                            tint = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    IconButton(
                         onClick = onDelete,
                         modifier =
                             Modifier.minimumInteractiveComponentSize()
@@ -799,8 +836,10 @@ private fun ClickRuleCard(
 
             if (rule.isTemplateRule) {
                 TemplateRulePreviewRow(
+                    ruleId = rule.id,
                     templatePath = rule.templatePath,
                     matchThreshold = rule.matchThreshold,
+                    onThresholdCommit = onThresholdChange,
                 )
             } else {
                 Row(
@@ -858,8 +897,10 @@ private fun ClickRuleCard(
 
 @Composable
 private fun TemplateRulePreviewRow(
+    ruleId: String,
     templatePath: String?,
     matchThreshold: Float,
+    onThresholdCommit: (Float) -> Unit,
 ) {
     val previewBitmap =
         remember(templatePath) {
@@ -867,7 +908,16 @@ private fun TemplateRulePreviewRow(
                 ?.takeIf { File(it).exists() }
                 ?.let { runCatching { BitmapFactory.decodeFile(it)?.asImageBitmap() }.getOrNull() }
         }
-    val thresholdPercent = (matchThreshold * 100f).roundToInt()
+    var sliderValue by
+        remember(ruleId, matchThreshold) {
+            mutableFloatStateOf(
+                matchThreshold.coerceIn(
+                    ClickRule.MIN_MATCH_THRESHOLD,
+                    ClickRule.MAX_MATCH_THRESHOLD,
+                )
+            )
+        }
+    val thresholdPercent = (sliderValue * 100f).roundToInt()
 
     Surface(
         shape = MaterialTheme.shapes.small,
@@ -875,43 +925,67 @@ private fun TemplateRulePreviewRow(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (previewBitmap != null) {
-                Image(
-                    bitmap = previewBitmap,
-                    contentDescription = stringResource(R.string.rule_template_label),
-                    contentScale = ContentScale.Fit,
-                    modifier =
-                        Modifier.widthIn(min = 56.dp, max = 112.dp)
-                            .heightIn(min = 34.dp, max = 48.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(MaterialTheme.colorScheme.surface),
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.CropFree,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(28.dp),
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (previewBitmap != null) {
+                    Image(
+                        bitmap = previewBitmap,
+                        contentDescription = stringResource(R.string.rule_template_label),
+                        contentScale = ContentScale.Fit,
+                        modifier =
+                            Modifier.widthIn(min = 56.dp, max = 112.dp)
+                                .heightIn(min = 34.dp, max = 48.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.surface),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.CropFree,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.rule_template_label).uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                    Text(
+                        text = stringResource(R.string.rule_template_threshold, thresholdPercent),
+                        style = MonoChipTextStyle,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = stringResource(R.string.rule_template_label).uppercase(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-                Text(
-                    text = stringResource(R.string.rule_template_threshold, thresholdPercent),
-                    style = MonoChipTextStyle,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
+            Slider(
+                value = sliderValue,
+                onValueChange = { raw ->
+                    sliderValue = ((raw * 100f).roundToInt() / 100f)
+                        .coerceIn(
+                            ClickRule.MIN_MATCH_THRESHOLD,
+                            ClickRule.MAX_MATCH_THRESHOLD,
+                        )
+                },
+                onValueChangeFinished = { onThresholdCommit(sliderValue) },
+                valueRange = ClickRule.MIN_MATCH_THRESHOLD..ClickRule.MAX_MATCH_THRESHOLD,
+                steps = 44,
+                colors =
+                    SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.secondary,
+                        activeTrackColor = MaterialTheme.colorScheme.secondary,
+                    ),
+                modifier = Modifier.fillMaxWidth().testTag("rule_threshold_slider_$ruleId"),
+            )
         }
     }
 }

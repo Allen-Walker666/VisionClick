@@ -55,7 +55,12 @@
     <string name="rule_action_label">Нажать</string>
     <string name="rule_cooldown_format">%1$d мс</string>
     <string name="rule_delete_cd">Удалить правило %1$s</string>
+    <string name="rule_edit_cd">Настроить правило %1$s</string>
     <string name="rule_toggle_cd">Переключить правило %1$s</string>
+    <string name="dialog_edit_rule_title">Настройки правила</string>
+    <string name="field_match_threshold_title">Порог совпадения шаблона</string>
+    <string name="field_match_threshold_value">%1$d%%</string>
+    <string name="field_match_threshold_hint">Ниже — мягче (для бликов и анимации), выше — строже</string>
     <string name="rules_empty_title">Список правил пуст</string>
     <string name="rules_empty_subtitle">Добавьте правило с текстом-триггером и названием кнопки для автоматического нажатия.</string>
 
@@ -90,6 +95,7 @@
     <!-- Overlay Panel Controls -->
     <string name="overlay_status_running">Активен</string>
     <string name="overlay_status_searching">Поиск…</string>
+    <string name="overlay_status_searching_count">Поиск (%1$d прав.)…</string>
     <string name="overlay_status_paused">Пауза</string>
     <string name="overlay_status_clicked_target">Клик: %1$s</string>
     <string name="overlay_status_cooldown_target">Клик: %1$s</string>
@@ -99,6 +105,9 @@
     <string name="overlay_btn_crosshair">Прицел</string>
     <string name="overlay_btn_crosshair_busy">…</string>
     <string name="overlay_btn_tap">Тап</string>
+    <string name="overlay_btn_collapse">Свернуть панель</string>
+    <string name="overlay_btn_collapse_symbol">—</string>
+    <string name="overlay_btn_expand">Развернуть панель VisionClick</string>
     <string name="overlay_btn_close">Закрыть</string>
     <string name="overlay_btn_close_symbol">✕</string>
     <string name="overlay_toast_accessibility_missing">Включите VisionClick в Спецвозможностях</string>

@@ -95,10 +95,41 @@ class RuleRepository private constructor(context: Context) {
     }
 
     fun updateRule(updatedRule: ClickRule) {
+        val sanitized =
+            updatedRule.copy(
+                name = updatedRule.name.trim(),
+                triggerText = updatedRule.triggerText.trim(),
+                actionText = updatedRule.actionText.trim(),
+                cooldownMs =
+                    updatedRule.cooldownMs.coerceIn(
+                        ClickRule.MIN_COOLDOWN_MS,
+                        ClickRule.MAX_COOLDOWN_MS,
+                    ),
+                matchThreshold =
+                    updatedRule.matchThreshold.coerceIn(
+                        ClickRule.MIN_MATCH_THRESHOLD,
+                        ClickRule.MAX_MATCH_THRESHOLD,
+                    ),
+            )
         synchronized(lock) {
             val updated =
                 _rules.value.map { rule ->
-                    if (rule.id == updatedRule.id) updatedRule else rule
+                    if (rule.id == sanitized.id) sanitized else rule
+                }
+            saveRulesLocked(updated)
+        }
+    }
+
+    fun updateRuleThreshold(ruleId: String, matchThreshold: Float) {
+        val clamped =
+            matchThreshold.coerceIn(
+                ClickRule.MIN_MATCH_THRESHOLD,
+                ClickRule.MAX_MATCH_THRESHOLD,
+            )
+        synchronized(lock) {
+            val updated =
+                _rules.value.map { rule ->
+                    if (rule.id == ruleId) rule.copy(matchThreshold = clamped) else rule
                 }
             saveRulesLocked(updated)
         }

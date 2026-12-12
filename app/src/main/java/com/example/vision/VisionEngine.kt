@@ -80,11 +80,13 @@ class VisionEngine(
 ) : Closeable {
 
     /**
-     * Evaluates enabled [activeRules] against the crisp native 1:1 [bitmap] (and optional
-     * [extraRegions] from Accessibility):
-     * - Template rules are checked directly via RGB [TemplateMatcher] (respecting optional
-     *   `triggerText` if present).
-     * - Text rules are checked against Accessibility regions and ML Kit OCR text blocks/lines.
+     * Evaluates ALL enabled [activeRules] strictly top-to-bottom against the crisp native 1:1
+     * [bitmap] (and optional [extraRegions] from Accessibility):
+     * - Never aborts on the first non-matching rule; every enabled rule is checked independently.
+     * - If a rule has `templatePath`, runs RGB [TemplateMatcher] (respecting optional `triggerText`).
+     * - If a rule has `actionText` (or `triggerText` + `actionText`), runs text matching against
+     *   Accessibility regions and ML Kit OCR text blocks/lines.
+     * - Returns immediately as soon as ANY enabled rule matches.
      *
      * Note: Caller remains responsible for recycling [bitmap] after this method returns.
      */
@@ -95,114 +97,57 @@ class VisionEngine(
         extraRegions: List<RecognizedTextRegion> = emptyList(),
     ): VisionMatch? {
         val enabledRules =
-            activeRules.filter { it.isEnabled && (it.actionText.isNotBlank() || it.isTemplateRule) }
+            activeRules.filter { it.isEnabled && (it.isTemplateRule || it.actionText.isNotBlank()) }
         if (enabledRules.isEmpty() || bitmap.isRecycled) {
             return null
         }
 
-        val templateRules = enabledRules.filter { it.isTemplateRule }
-        val textRules = enabledRules.filterNot { it.isTemplateRule }
+        var coarseFrameComputed = false
+        var cachedCoarseFrame: TemplateMatcher.CoarseScreenFrame? = null
 
-        // 1) Fast template rules without a text trigger (pure pixel match — instant & font-agnostic).
-        val directTemplateRules = templateRules.filter { it.triggerText.isBlank() }
-        if (directTemplateRules.isNotEmpty()) {
-            val coarseFrame = templateMatcher.createCoarseFrame(bitmap)
-            if (coarseFrame != null) {
-                for (rule in directTemplateRules) {
-                    val path = rule.templatePath ?: continue
-                    val match =
-                        templateMatcher.findMatch(
-                            screenBitmap = bitmap,
-                            coarseFrame = coarseFrame,
-                            templatePath = path,
-                            threshold = rule.matchThreshold,
-                            ignoredBitmapBounds = ignoredBitmapBounds,
-                        )
-                    if (match != null) {
-                        return VisionMatch(
-                            rule = rule,
-                            centerX = match.centerX,
-                            centerY = match.centerY,
-                            cooldownMs = rule.cooldownMs,
-                            matchedActionText = rule.name,
-                        )
+        var ocrComputed = false
+        var cachedOcrRegions: List<RecognizedTextRegion> = emptyList()
+
+        fun getCoarseFrame(): TemplateMatcher.CoarseScreenFrame? {
+            if (!coarseFrameComputed) {
+                coarseFrameComputed = true
+                cachedCoarseFrame = templateMatcher.createCoarseFrame(bitmap)
+            }
+            return cachedCoarseFrame
+        }
+
+        suspend fun getCombinedTextRegions(): List<RecognizedTextRegion> {
+            if (!ocrComputed) {
+                ocrComputed = true
+                cachedOcrRegions =
+                    try {
+                        recognizeBitmapRegions(bitmap)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
                     }
-                }
             }
+            return if (extraRegions.isEmpty()) cachedOcrRegions else extraRegions + cachedOcrRegions
         }
 
-        // 2) Fast path for text rules using exact Accessibility text regions when available.
-        if (textRules.isNotEmpty() && extraRegions.isNotEmpty()) {
-            val accessibilityMatch =
-                matchRules(
-                    regions = extraRegions,
-                    rules = textRules,
-                    ignoredBounds = ignoredBitmapBounds,
+        return evaluateRulesInOrder(
+            rules = enabledRules,
+            ignoredBounds = ignoredBitmapBounds,
+            fastTextRegions = extraRegions,
+            loadFullTextRegions = { getCombinedTextRegions() },
+            findTemplateMatch = { rule ->
+                val path = rule.templatePath ?: return@evaluateRulesInOrder null
+                val coarseFrame = getCoarseFrame() ?: return@evaluateRulesInOrder null
+                templateMatcher.findMatch(
+                    screenBitmap = bitmap,
+                    coarseFrame = coarseFrame,
+                    templatePath = path,
+                    threshold = rule.matchThreshold,
+                    ignoredBitmapBounds = ignoredBitmapBounds,
                 )
-            if (accessibilityMatch != null) {
-                return accessibilityMatch
-            }
-        }
-
-        // 3) Run ML Kit OCR directly on the original sharp 1:1 native bitmap if text rules or
-        //    text-triggered template rules exist.
-        val triggeredTemplateRules = templateRules.filter { it.triggerText.isNotBlank() }
-        if (textRules.isEmpty() && triggeredTemplateRules.isEmpty()) {
-            return null
-        }
-
-        val ocrRegions = recognizeBitmapRegions(bitmap)
-        val combined =
-            if (extraRegions.isEmpty()) ocrRegions else extraRegions + ocrRegions
-
-        if (textRules.isNotEmpty() && combined.isNotEmpty()) {
-            val textMatch =
-                matchRules(
-                    regions = combined,
-                    rules = textRules,
-                    ignoredBounds = ignoredBitmapBounds,
-                )
-            if (textMatch != null) {
-                return textMatch
-            }
-        }
-
-        if (triggeredTemplateRules.isNotEmpty() && combined.isNotEmpty()) {
-            val visibleRegions =
-                if (ignoredBitmapBounds == null) {
-                    combined
-                } else {
-                    combined.filterNot { ignoredBitmapBounds.contains(it.centerX, it.centerY) }
-                }
-            val coarseFrame = templateMatcher.createCoarseFrame(bitmap)
-            if (coarseFrame != null) {
-                for (rule in triggeredTemplateRules) {
-                    val triggerMatched =
-                        visibleRegions.any { matchesQuery(it.text, rule.triggerText) }
-                    if (!triggerMatched) continue
-                    val path = rule.templatePath ?: continue
-                    val match =
-                        templateMatcher.findMatch(
-                            screenBitmap = bitmap,
-                            coarseFrame = coarseFrame,
-                            templatePath = path,
-                            threshold = rule.matchThreshold,
-                            ignoredBitmapBounds = ignoredBitmapBounds,
-                        )
-                    if (match != null) {
-                        return VisionMatch(
-                            rule = rule,
-                            centerX = match.centerX,
-                            centerY = match.centerY,
-                            cooldownMs = rule.cooldownMs,
-                            matchedActionText = rule.name,
-                        )
-                    }
-                }
-            }
-        }
-
-        return null
+            },
+        )
     }
 
     /**
@@ -298,7 +243,126 @@ class VisionEngine(
         private const val MAX_CROSSHAIR_CANDIDATES = 40
 
         /**
-         * Pure rule-matching logic operating on extracted [RecognizedTextRegion] entries:
+         * Pure top-to-bottom rule evaluator that iterates through EVERY enabled rule independently:
+         * - Skips disabled rules without stopping.
+         * - Evaluates template rules via [findTemplateMatch] (respecting optional `triggerText`).
+         * - Evaluates text rules via [fastTextRegions] and lazily loaded [loadFullTextRegions].
+         * - Returns immediately as soon as ANY rule matches; returns null only after all rules fail.
+         */
+        suspend fun evaluateRulesInOrder(
+            rules: List<ClickRule>,
+            ignoredBounds: PixelBounds? = null,
+            fastTextRegions: List<RecognizedTextRegion> = emptyList(),
+            loadFullTextRegions: suspend () -> List<RecognizedTextRegion>,
+            findTemplateMatch: (ClickRule) -> TemplateMatchResult?,
+        ): VisionMatch? {
+            if (rules.isEmpty()) return null
+
+            val visibleFastRegions = filterVisibleRegions(fastTextRegions, ignoredBounds)
+            var fullRegionsLoaded = false
+            var visibleFullRegions: List<RecognizedTextRegion> = emptyList()
+
+            suspend fun getVisibleFullRegions(): List<RecognizedTextRegion> {
+                if (!fullRegionsLoaded) {
+                    fullRegionsLoaded = true
+                    visibleFullRegions = filterVisibleRegions(loadFullTextRegions(), ignoredBounds)
+                }
+                return visibleFullRegions
+            }
+
+            for (rule in rules) {
+                if (!rule.isEnabled) continue
+
+                if (rule.isTemplateRule) {
+                    val triggerQuery = rule.triggerText.trim()
+                    val triggerSatisfied =
+                        if (triggerQuery.isEmpty()) {
+                            true
+                        } else {
+                            visibleFastRegions.any { matchesQuery(it.text, triggerQuery) } ||
+                                getVisibleFullRegions().any { matchesQuery(it.text, triggerQuery) }
+                        }
+
+                    if (triggerSatisfied) {
+                        val templateMatch = findTemplateMatch(rule)
+                        if (templateMatch != null) {
+                            return VisionMatch(
+                                rule = rule,
+                                centerX = templateMatch.centerX,
+                                centerY = templateMatch.centerY,
+                                cooldownMs = rule.cooldownMs,
+                                matchedActionText = rule.name,
+                            )
+                        }
+                    }
+                }
+
+                if (rule.actionText.isNotBlank()) {
+                    val fastHit = matchSingleTextRule(visibleFastRegions, rule)
+                    if (fastHit != null) {
+                        return fastHit
+                    }
+                    val fullHit = matchSingleTextRule(getVisibleFullRegions(), rule)
+                    if (fullHit != null) {
+                        return fullHit
+                    }
+                }
+            }
+            return null
+        }
+
+        private fun filterVisibleRegions(
+            regions: List<RecognizedTextRegion>,
+            ignoredBounds: PixelBounds?,
+        ): List<RecognizedTextRegion> {
+            if (regions.isEmpty()) return emptyList()
+            return if (ignoredBounds == null) {
+                regions
+            } else {
+                regions.filterNot { ignoredBounds.contains(it.centerX, it.centerY) }
+            }
+        }
+
+        private fun matchSingleTextRule(
+            visibleRegions: List<RecognizedTextRegion>,
+            rule: ClickRule,
+        ): VisionMatch? {
+            if (visibleRegions.isEmpty()) return null
+            val actionQuery = rule.actionText.trim()
+            if (actionQuery.isEmpty()) return null
+
+            val triggerQuery = rule.triggerText.trim()
+            val triggerSatisfied =
+                if (triggerQuery.isEmpty()) {
+                    true
+                } else {
+                    visibleRegions.any { region ->
+                        matchesQuery(candidate = region.text, query = triggerQuery)
+                    }
+                }
+            if (!triggerSatisfied) return null
+
+            val actionTarget =
+                visibleRegions.firstOrNull {
+                    it.isLine && matchesQuery(candidate = it.text, query = actionQuery)
+                }
+                    ?: visibleRegions.firstOrNull {
+                        !it.isLine && matchesQuery(candidate = it.text, query = actionQuery)
+                    }
+                    ?: return null
+
+            return VisionMatch(
+                rule = rule,
+                centerX = actionTarget.centerX,
+                centerY = actionTarget.centerY,
+                cooldownMs = rule.cooldownMs,
+                matchedActionText = actionTarget.text,
+            )
+        }
+
+        /**
+         * Pure text rule-matching logic operating on extracted [RecognizedTextRegion] entries:
+         * - Iterates through ALL enabled text rules top-to-bottom without stopping on mismatches.
          * - Excludes regions whose center lies inside [ignoredBounds] (e.g., floating overlay).
          * - If `triggerText` is non-blank, verifies that some screen text matches it.
          * - If `triggerText` is blank, skips directly to searching `actionText`.
@@ -311,48 +375,13 @@ class VisionEngine(
             ignoredBounds: PixelBounds? = null,
         ): VisionMatch? {
             if (regions.isEmpty() || rules.isEmpty()) return null
-
-            val visibleRegions =
-                if (ignoredBounds == null) {
-                    regions
-                } else {
-                    regions.filterNot { ignoredBounds.contains(it.centerX, it.centerY) }
-                }
+            val visibleRegions = filterVisibleRegions(regions, ignoredBounds)
             if (visibleRegions.isEmpty()) return null
-
-            val lines = visibleRegions.filter { it.isLine }
-            val blocks = visibleRegions.filterNot { it.isLine }
 
             for (rule in rules) {
                 if (!rule.isEnabled || rule.isTemplateRule) continue
-                val actionQuery = rule.actionText.trim()
-                if (actionQuery.isEmpty()) continue
-
-                val triggerQuery = rule.triggerText.trim()
-                val triggerSatisfied =
-                    if (triggerQuery.isEmpty()) {
-                        true
-                    } else {
-                        visibleRegions.any { region ->
-                            matchesQuery(candidate = region.text, query = triggerQuery)
-                        }
-                    }
-
-                if (!triggerSatisfied) continue
-
-                val actionTarget =
-                    lines.firstOrNull { matchesQuery(candidate = it.text, query = actionQuery) }
-                        ?: blocks.firstOrNull { matchesQuery(candidate = it.text, query = actionQuery) }
-
-                if (actionTarget != null) {
-                    return VisionMatch(
-                        rule = rule,
-                        centerX = actionTarget.centerX,
-                        centerY = actionTarget.centerY,
-                        cooldownMs = rule.cooldownMs,
-                        matchedActionText = actionTarget.text,
-                    )
-                }
+                val hit = matchSingleTextRule(visibleRegions, rule)
+                if (hit != null) return hit
             }
             return null
         }

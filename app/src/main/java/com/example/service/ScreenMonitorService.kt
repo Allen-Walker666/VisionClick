@@ -69,6 +69,7 @@ enum class MonitorState {
  */
 data class MonitorStatusInfo(
     val state: MonitorState = MonitorState.IDLE,
+    val activeRulesCount: Int = 0,
     val lastRuleName: String? = null,
     val lastMatchedAction: String? = null,
     val lastClickX: Int? = null,
@@ -333,15 +334,24 @@ class ScreenMonitorService : Service() {
 
                     val enabledRules = ruleRepository.getEnabledRules()
                     if (enabledRules.isEmpty()) {
-                        if (_monitorState.value != MonitorState.IDLE) {
-                            publishState(MonitorState.IDLE)
+                        if (
+                            _monitorState.value != MonitorState.IDLE ||
+                                _statusInfo.value.activeRulesCount != 0
+                        ) {
+                            publishState(MonitorState.IDLE, activeRulesCount = 0)
                         }
                         delay(SCAN_INTERVAL_MS)
                         continue
                     }
 
-                    if (_monitorState.value != MonitorState.SCANNING) {
-                        publishState(MonitorState.SCANNING)
+                    if (
+                        _monitorState.value != MonitorState.SCANNING ||
+                            _statusInfo.value.activeRulesCount != enabledRules.size
+                    ) {
+                        publishState(
+                            state = MonitorState.SCANNING,
+                            activeRulesCount = enabledRules.size,
+                        )
                     }
 
                     val overlayScreenBounds =
@@ -410,12 +420,15 @@ class ScreenMonitorService : Service() {
                                 screenHeight = realScreenHeight,
                             )
 
+                        val matchedActionLabel =
+                            match.matchedActionText.ifBlank { match.rule.name }
                         val accessibilityService = SmartClickAccessibilityService.instance
                         if (accessibilityService == null) {
                             publishState(
                                 state = MonitorState.ERROR,
+                                activeRulesCount = enabledRules.size,
                                 lastRuleName = match.rule.name,
-                                lastMatchedAction = match.rule.actionText,
+                                lastMatchedAction = matchedActionLabel,
                                 errorMessage = getString(R.string.overlay_toast_accessibility_missing),
                             )
                             delay(SCAN_INTERVAL_MS)
@@ -424,8 +437,9 @@ class ScreenMonitorService : Service() {
 
                         publishState(
                             state = MonitorState.CLICKED,
+                            activeRulesCount = enabledRules.size,
                             lastRuleName = match.rule.name,
-                            lastMatchedAction = match.rule.actionText,
+                            lastMatchedAction = matchedActionLabel,
                             lastClickX = realX.toInt(),
                             lastClickY = realY.toInt(),
                             cooldownMs = match.cooldownMs,
@@ -454,8 +468,9 @@ class ScreenMonitorService : Service() {
                         if (!dispatched) {
                             publishState(
                                 state = MonitorState.ERROR,
+                                activeRulesCount = enabledRules.size,
                                 lastRuleName = match.rule.name,
-                                lastMatchedAction = match.rule.actionText,
+                                lastMatchedAction = matchedActionLabel,
                                 errorMessage = getString(R.string.monitor_error_gesture_failed),
                             )
                             delay(SCAN_INTERVAL_MS)
@@ -464,8 +479,9 @@ class ScreenMonitorService : Service() {
 
                         publishState(
                             state = MonitorState.COOLDOWN,
+                            activeRulesCount = enabledRules.size,
                             lastRuleName = match.rule.name,
-                            lastMatchedAction = match.rule.actionText,
+                            lastMatchedAction = matchedActionLabel,
                             lastClickX = realX.toInt(),
                             lastClickY = realY.toInt(),
                             cooldownMs = match.cooldownMs,
@@ -594,7 +610,9 @@ class ScreenMonitorService : Service() {
                         overlayManager?.setTemporarilyHidden(true)
                     }
 
-                    delay(CROSSHAIR_HIDE_SETTLE_MS)
+                    // Wait 100 ms with both panel and selection frame INVISIBLE so SurfaceFlinger
+                    // delivers a clean, unobstructed game frame without overlay artifacts.
+                    delay(TEMPLATE_CAPTURE_HIDE_DELAY_MS)
 
                     var frameBitmap = acquireLatestFrameBitmap()
                     if (frameBitmap == null) {
@@ -691,6 +709,7 @@ class ScreenMonitorService : Service() {
                 } finally {
                     isCrosshairCapturing = false
                     withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.dismissRegionSelectorOverlay(restorePanel = true)
                         overlayManager?.setTemporarilyHidden(false)
                     }
                 }
@@ -747,6 +766,7 @@ class ScreenMonitorService : Service() {
 
     private fun publishState(
         state: MonitorState,
+        activeRulesCount: Int = ruleRepository.getEnabledRules().size,
         lastRuleName: String? = _statusInfo.value.lastRuleName,
         lastMatchedAction: String? = _statusInfo.value.lastMatchedAction,
         lastClickX: Int? = _statusInfo.value.lastClickX,
@@ -758,6 +778,7 @@ class ScreenMonitorService : Service() {
         _statusInfo.value =
             MonitorStatusInfo(
                 state = state,
+                activeRulesCount = activeRulesCount,
                 lastRuleName = lastRuleName,
                 lastMatchedAction = lastMatchedAction,
                 lastClickX = lastClickX,
@@ -891,6 +912,7 @@ class ScreenMonitorService : Service() {
         private const val IMAGE_READER_MAX_IMAGES = 2
         private const val SCAN_INTERVAL_MS = 800L
         private const val PAUSED_POLL_INTERVAL_MS = 350L
+        private const val TEMPLATE_CAPTURE_HIDE_DELAY_MS = 100L
         private const val CROSSHAIR_HIDE_SETTLE_MS = 140L
         private const val CROSSHAIR_RETRY_DELAY_MS = 120L
         private const val OVERLAY_TAP_CLEAR_DELAY_MS = 45L

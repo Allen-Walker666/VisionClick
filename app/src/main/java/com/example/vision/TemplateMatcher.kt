@@ -92,7 +92,7 @@ class TemplateMatcher {
             return null
         }
 
-        val coarseThreshold = (threshold - COARSE_MARGIN).coerceAtLeast(0.55f)
+        val coarseThreshold = (threshold - COARSE_MARGIN).coerceAtLeast(0.40f)
         val topCandidates =
             findTopCoarseCandidates(
                 coarseFrame = coarseFrame,
@@ -404,7 +404,7 @@ class TemplateMatcher {
             templateWidth: Int,
             templateHeight: Int,
             stepPx: Int = 4,
-            threshold: Float = 0.80f,
+            threshold: Float = 0.68f,
             ignoredBounds: PixelBounds? = null,
         ): TemplateMatchResult? {
             if (templateWidth > screenWidth || templateHeight > screenHeight) return null

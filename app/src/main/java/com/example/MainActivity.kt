@@ -230,6 +230,8 @@ class MainActivity : ComponentActivity() {
                     onDismissAddDialog = viewModel::dismissAddRuleDialog,
                     onSaveNewRule = viewModel::addRule,
                     onToggleRule = viewModel::toggleRule,
+                    onUpdateRule = viewModel::updateRule,
+                    onUpdateRuleThreshold = viewModel::updateRuleThreshold,
                     onDeleteRule = { rule ->
                         viewModel.deleteRule(rule.id)
                         coroutineScope.launch {
