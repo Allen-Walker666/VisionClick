@@ -40,6 +40,7 @@ import com.example.vision.TessDataManager
 import com.example.vision.VisionEngine
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +63,7 @@ enum class MonitorState {
     SCANNING,
     CLICKED,
     COOLDOWN,
+    CAPTURE_STOPPED,
     ERROR,
 }
 
@@ -90,6 +92,8 @@ class ScreenMonitorService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val captureLock = Any()
+    private val frameCacheLock = Any()
+    private val ruleLastTriggeredAt = ConcurrentHashMap<String, Long>()
 
     private lateinit var ruleRepository: RuleRepository
     private var visionEngine: VisionEngine? = null
@@ -97,10 +101,12 @@ class ScreenMonitorService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var lastValidBitmap: Bitmap? = null
     private var scanJob: Job? = null
     private var crosshairJob: Job? = null
 
     @Volatile private var isCrosshairCapturing: Boolean = false
+    @Volatile private var isStoppingManually: Boolean = false
     @Volatile private var realScreenWidth: Int = 1080
     @Volatile private var realScreenHeight: Int = 1920
     @Volatile private var captureWidth: Int = 540
@@ -109,8 +115,14 @@ class ScreenMonitorService : Service() {
     private val projectionCallback =
         object : MediaProjection.Callback() {
             override fun onStop() {
-                Log.i(TAG, "MediaProjection stopped by system")
-                stopSelf()
+                Log.w(TAG, "MediaProjection stopped/revoked by system")
+                if (isStoppingManually) return
+                releaseCaptureSession(clearCachedFrame = false)
+                _isPaused.value = true
+                publishState(
+                    state = MonitorState.CAPTURE_STOPPED,
+                    errorMessage = getString(R.string.overlay_status_capture_stopped),
+                )
             }
 
             override fun onCapturedContentResize(width: Int, height: Int) {
@@ -133,11 +145,14 @@ class ScreenMonitorService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                isStoppingManually = true
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_PAUSE -> {
-                togglePauseState()
+                if (_monitorState.value != MonitorState.CAPTURE_STOPPED) {
+                    togglePauseState()
+                }
                 return START_STICKY
             }
         }
@@ -214,14 +229,18 @@ class ScreenMonitorService : Service() {
                 onRequestCrosshairScan = { runCrosshairCapture() },
                 onWordSelected = { detected -> handleCrosshairWordSelected(detected) },
                 onRegionSelected = { screenRect -> captureAndSaveTemplateRule(screenRect) },
-                onCloseService = { stopSelf() },
+                onCloseService = {
+                    isStoppingManually = true
+                    stopSelf()
+                },
             ).also { manager ->
                 manager.show()
             }
     }
 
     private fun startScreenCaptureSession(resultCode: Int, resultData: Intent): Boolean {
-        releaseCaptureSession()
+        isStoppingManually = false
+        releaseCaptureSession(clearCachedFrame = true)
 
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -368,6 +387,7 @@ class ScreenMonitorService : Service() {
                         delay(SCAN_INTERVAL_MS)
                         continue
                     }
+                    cacheValidFrame(frameBitmap)
 
                     val ignoredBitmapBounds =
                         overlayScreenBounds?.let { rect ->
@@ -388,6 +408,7 @@ class ScreenMonitorService : Service() {
                             ?.extractWindowTextRegions()
                             .orEmpty()
 
+                    val nowMs = System.currentTimeMillis()
                     val match =
                         try {
                             visionEngine?.analyze(
@@ -395,6 +416,8 @@ class ScreenMonitorService : Service() {
                                 activeRules = enabledRules,
                                 ignoredBitmapBounds = ignoredBitmapBounds,
                                 extraRegions = extraAccessibilityRegions,
+                                ruleLastTriggeredAt = ruleLastTriggeredAt,
+                                nowMs = nowMs,
                             )
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -481,6 +504,9 @@ class ScreenMonitorService : Service() {
                             continue
                         }
 
+                        // Record independent cooldown only for this triggered rule so other rules
+                        // remain unblocked on the very next scan tick.
+                        ruleLastTriggeredAt[match.rule.id] = System.currentTimeMillis()
                         publishState(
                             state = MonitorState.COOLDOWN,
                             activeRulesCount = enabledRules.size,
@@ -490,7 +516,7 @@ class ScreenMonitorService : Service() {
                             lastClickY = realY.toInt(),
                             cooldownMs = match.cooldownMs,
                         )
-                        delay(match.cooldownMs.coerceAtLeast(SCAN_INTERVAL_MS))
+                        delay(SCAN_INTERVAL_MS)
                     } else {
                         delay(SCAN_INTERVAL_MS)
                     }
@@ -510,20 +536,19 @@ class ScreenMonitorService : Service() {
             serviceScope.launch {
                 isCrosshairCapturing = true
                 try {
-                    withContext(Dispatchers.Main.immediate) {
-                        overlayManager?.setTemporarilyHidden(true)
-                    }
+                    val overlayBoundsBeforeHide =
+                        withContext(Dispatchers.Main.immediate) {
+                            val bounds = overlayManager?.getOverlayScreenBounds(includeHidden = true)
+                            overlayManager?.setTemporarilyHidden(true)
+                            bounds
+                        }
 
-                    // Allow VirtualDisplay to produce a clean frame without the floating overlay.
-                    delay(CROSSHAIR_HIDE_SETTLE_MS)
+                    // Wait 120 ms with the overlay INVISIBLE so SurfaceFlinger produces a clean
+                    // frame without clicker panel text.
+                    delay(OVERLAY_CAPTURE_HIDE_DELAY_MS)
 
-                    var bitmap = acquireLatestFrameBitmap()
-                    if (bitmap == null) {
-                        delay(CROSSHAIR_RETRY_DELAY_MS)
-                        bitmap = acquireLatestFrameBitmap()
-                    }
-
-                    if (bitmap == null) {
+                    val captured = acquireFreshOrCachedFrameBitmap()
+                    if (captured == null) {
                         withContext(Dispatchers.Main.immediate) {
                             overlayManager?.setTemporarilyHidden(false)
                             overlayManager?.setCrosshairScanning(false)
@@ -536,6 +561,23 @@ class ScreenMonitorService : Service() {
                         return@launch
                     }
 
+                    val (bitmap, usedCachedFallback) = captured
+                    val ignoredBounds =
+                        if (usedCachedFallback && overlayBoundsBeforeHide != null) {
+                            VisionEngine.mapScreenRectToBitmapBounds(
+                                screenLeft = overlayBoundsBeforeHide.left,
+                                screenTop = overlayBoundsBeforeHide.top,
+                                screenRight = overlayBoundsBeforeHide.right,
+                                screenBottom = overlayBoundsBeforeHide.bottom,
+                                captureWidth = bitmap.width,
+                                captureHeight = bitmap.height,
+                                screenWidth = realScreenWidth,
+                                screenHeight = realScreenHeight,
+                            )
+                        } else {
+                            null
+                        }
+
                     val extraAccessibilityRegions =
                         SmartClickAccessibilityService.instance
                             ?.extractWindowTextRegions()
@@ -545,6 +587,7 @@ class ScreenMonitorService : Service() {
                         try {
                             visionEngine?.detectScreenTexts(
                                 bitmap = bitmap,
+                                ignoredBitmapBounds = ignoredBounds,
                                 extraRegions = extraAccessibilityRegions,
                             ) ?: emptyList()
                         } catch (cancelled: CancellationException) {
@@ -600,11 +643,15 @@ class ScreenMonitorService : Service() {
     }
 
     /**
-     * Captures an unobstructed 1:1 native screen frame, crops [screenRect], compresses it to a PNG
-     * inside `filesDir/templates/`, and registers a new template-matching [ClickRule].
+     * Captures an unobstructed 1:1 native screen frame (falling back to [lastValidBitmap] if the
+     * screen is static), crops [screenRect], compresses it to a PNG inside `filesDir/templates/`,
+     * and registers a new template-matching [ClickRule].
      */
     private fun captureAndSaveTemplateRule(screenRect: Rect) {
-        if (isCrosshairCapturing) return
+        if (isCrosshairCapturing) {
+            mainHandler.post { overlayManager?.dismissRegionSelectorOverlay(restorePanel = true) }
+            return
+        }
         crosshairJob?.cancel()
         crosshairJob =
             serviceScope.launch {
@@ -614,17 +661,12 @@ class ScreenMonitorService : Service() {
                         overlayManager?.setTemporarilyHidden(true)
                     }
 
-                    // Wait 100 ms with both panel and selection frame INVISIBLE so SurfaceFlinger
+                    // Wait 120 ms with both panel and selection frame INVISIBLE so SurfaceFlinger
                     // delivers a clean, unobstructed game frame without overlay artifacts.
-                    delay(TEMPLATE_CAPTURE_HIDE_DELAY_MS)
+                    delay(OVERLAY_CAPTURE_HIDE_DELAY_MS)
 
-                    var frameBitmap = acquireLatestFrameBitmap()
-                    if (frameBitmap == null) {
-                        delay(CROSSHAIR_RETRY_DELAY_MS)
-                        frameBitmap = acquireLatestFrameBitmap()
-                    }
-
-                    if (frameBitmap == null) {
+                    val captured = acquireFreshOrCachedFrameBitmap()
+                    if (captured == null) {
                         withContext(Dispatchers.Main.immediate) {
                             Toast.makeText(
                                 this@ScreenMonitorService,
@@ -634,6 +676,8 @@ class ScreenMonitorService : Service() {
                         }
                         return@launch
                     }
+
+                    val frameBitmap = captured.first
 
                     val savedInfo: Triple<File, Int, Int>? =
                         try {
@@ -721,6 +765,55 @@ class ScreenMonitorService : Service() {
     }
 
     /**
+     * Captures a fresh frame from [imageReader] (with one short retry) and automatically falls
+     * back to a copy of [lastValidBitmap] when no new frame has been queued on a static screen.
+     */
+    private suspend fun acquireFreshOrCachedFrameBitmap(): Pair<Bitmap, Boolean>? {
+        var fresh = acquireLatestFrameBitmap()
+        if (fresh == null) {
+            delay(CROSSHAIR_RETRY_DELAY_MS)
+            fresh = acquireLatestFrameBitmap()
+        }
+        if (fresh != null) {
+            cacheValidFrame(fresh)
+            return fresh to false
+        }
+        val cachedCopy = copyLastValidFrame() ?: return null
+        return cachedCopy to true
+    }
+
+    private fun cacheValidFrame(source: Bitmap) {
+        if (source.isRecycled) return
+        val copy =
+            runCatching { source.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
+        synchronized(frameCacheLock) {
+            val previous = lastValidBitmap
+            lastValidBitmap = copy
+            if (previous != null && previous !== copy && !previous.isRecycled) {
+                previous.recycle()
+            }
+        }
+    }
+
+    private fun copyLastValidFrame(): Bitmap? {
+        synchronized(frameCacheLock) {
+            val cached = lastValidBitmap ?: return null
+            if (cached.isRecycled) return null
+            return runCatching { cached.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        }
+    }
+
+    private fun clearLastValidFrame() {
+        synchronized(frameCacheLock) {
+            val previous = lastValidBitmap
+            lastValidBitmap = null
+            if (previous != null && !previous.isRecycled) {
+                previous.recycle()
+            }
+        }
+    }
+
+    /**
      * Pulls the freshest frame from [imageReader], copies RGBA_8888 bytes into a tightly cropped
      * [Bitmap], and immediately closes the [Image] and recycles any padded buffer bitmap.
      */
@@ -798,6 +891,7 @@ class ScreenMonitorService : Service() {
     }
 
     private fun togglePauseState() {
+        if (_monitorState.value == MonitorState.CAPTURE_STOPPED) return
         val nextPaused = !_isPaused.value
         _isPaused.value = nextPaused
         val nextState = if (nextPaused) MonitorState.IDLE else MonitorState.SCANNING
@@ -848,10 +942,11 @@ class ScreenMonitorService : Service() {
 
         val activeRulesCount = ruleRepository.getEnabledRules().size
         val stateLabel =
-            if (isPaused) {
-                getString(R.string.overlay_status_paused)
-            } else {
-                stateLabelFor(state)
+            when {
+                state == MonitorState.CAPTURE_STOPPED ->
+                    getString(R.string.overlay_status_capture_stopped)
+                isPaused -> getString(R.string.overlay_status_paused)
+                else -> stateLabelFor(state)
             }
         val contentText =
             getString(R.string.notification_text_state, stateLabel, activeRulesCount)
@@ -874,10 +969,11 @@ class ScreenMonitorService : Service() {
             MonitorState.SCANNING -> getString(R.string.monitor_state_scanning)
             MonitorState.CLICKED -> getString(R.string.monitor_state_clicked)
             MonitorState.COOLDOWN -> getString(R.string.monitor_state_cooldown)
+            MonitorState.CAPTURE_STOPPED -> getString(R.string.overlay_status_capture_stopped)
             MonitorState.ERROR -> getString(R.string.monitor_state_error)
         }
 
-    private fun releaseCaptureSession() {
+    private fun releaseCaptureSession(clearCachedFrame: Boolean = true) {
         scanJob?.cancel()
         scanJob = null
         crosshairJob?.cancel()
@@ -891,12 +987,17 @@ class ScreenMonitorService : Service() {
         runCatching { mediaProjection?.unregisterCallback(projectionCallback) }
         runCatching { mediaProjection?.stop() }
         mediaProjection = null
+        if (clearCachedFrame) {
+            clearLastValidFrame()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        releaseCaptureSession()
+        isStoppingManually = true
+        releaseCaptureSession(clearCachedFrame = true)
+        ruleLastTriggeredAt.clear()
         overlayManager?.destroy()
         overlayManager = null
         runCatching { visionEngine?.close() }
@@ -916,8 +1017,7 @@ class ScreenMonitorService : Service() {
         private const val IMAGE_READER_MAX_IMAGES = 2
         private const val SCAN_INTERVAL_MS = 800L
         private const val PAUSED_POLL_INTERVAL_MS = 350L
-        private const val TEMPLATE_CAPTURE_HIDE_DELAY_MS = 100L
-        private const val CROSSHAIR_HIDE_SETTLE_MS = 140L
+        private const val OVERLAY_CAPTURE_HIDE_DELAY_MS = 120L
         private const val CROSSHAIR_RETRY_DELAY_MS = 120L
         private const val OVERLAY_TAP_CLEAR_DELAY_MS = 45L
 

@@ -368,8 +368,88 @@ class VisionEngineTest {
             assertEquals("text_hit", match!!.rule.id)
             assertEquals(220f, match.centerX, 0.01f)
             assertEquals(730f, match.centerY, 0.01f)
-            assertEquals(0.68f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
+            assertEquals(0.62f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
+            assertEquals(30f, VisionEngine.MIN_OCR_CONFIDENCE, 0.01f)
         }
+
+    @Test
+    fun `evaluateRulesInOrder skips rule on independent cooldown so next rule triggers immediately`() =
+        kotlinx.coroutines.test.runTest {
+            val rules =
+                listOf(
+                    ClickRule(
+                        id = "rule_a",
+                        name = "Кнопка А",
+                        actionText = "Испытание",
+                        cooldownMs = 5000L,
+                        isEnabled = true,
+                    ),
+                    ClickRule(
+                        id = "rule_b",
+                        name = "Кнопка Б",
+                        actionText = "Повтор",
+                        cooldownMs = 3000L,
+                        isEnabled = true,
+                    ),
+                )
+            val regions =
+                listOf(
+                    RecognizedTextRegion("Испытание", 100, 300, 300, 360, isLine = true),
+                    RecognizedTextRegion("Повтор", 100, 700, 300, 760, isLine = true),
+                )
+
+            // rule_a was triggered 1000ms ago (still inside its 5000ms cooldown) -> must skip to rule_b!
+            val match =
+                VisionEngine.evaluateRulesInOrder(
+                    rules = rules,
+                    fastTextRegions = regions,
+                    ruleLastTriggeredAt = mapOf("rule_a" to 10_000L),
+                    nowMs = 11_000L,
+                    loadFullTextRegions = { regions },
+                    findTemplateMatch = { null },
+                )
+
+            assertNotNull(match)
+            assertEquals("rule_b", match!!.rule.id)
+            assertEquals(200f, match.centerX, 0.01f)
+            assertEquals(730f, match.centerY, 0.01f)
+        }
+
+    @Test
+    fun `templateMatcher matches animated buttons within 40 RGB channel tolerance`() {
+        val screenW = 100
+        val screenH = 100
+        val screenPixels = IntArray(screenW * screenH) { 0xFF000000.toInt() }
+
+        val tplW = 24
+        val tplH = 24
+        // Template is RGB(100, 140, 200)
+        val templatePixels = IntArray(tplW * tplH) { 0xFF648CC8.toInt() }
+        // Screen button is slightly brighter/animated: RGB(135, 175, 230) -> diff (35, 35, 30) <= 40!
+        val shiftedColor = 0xFF87AFE6.toInt()
+        for (y in 40 until 40 + tplH) {
+            for (x in 32 until 32 + tplW) {
+                screenPixels[y * screenW + x] = shiftedColor
+            }
+        }
+
+        val match =
+            com.example.vision.TemplateMatcher.matchInPixelBuffer(
+                screenPixels = screenPixels,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                templatePixels = templatePixels,
+                templateWidth = tplW,
+                templateHeight = tplH,
+                stepPx = 4,
+                threshold = 0.62f,
+            )
+
+        assertNotNull(match)
+        assertEquals(32 + tplW * 0.5f, match!!.centerX, 0.01f)
+        assertEquals(40 + tplH * 0.5f, match.centerY, 0.01f)
+        assertEquals(1.0f, match.similarity, 0.01f)
+    }
 
     @Test
     fun `computeOcrDimensions downscales wide frames to 800px preserving aspect ratio`() {

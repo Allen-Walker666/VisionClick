@@ -245,7 +245,9 @@ private fun HeroStatusHeader(
         animateColorAsState(
             targetValue =
                 when {
-                    uiState.monitorState == MonitorState.ERROR -> MaterialTheme.colorScheme.error
+                    uiState.monitorState == MonitorState.ERROR ||
+                        uiState.monitorState == MonitorState.CAPTURE_STOPPED ->
+                        MaterialTheme.colorScheme.error
                     uiState.isPanelRunning && uiState.isPanelPaused -> MaterialTheme.colorScheme.tertiary
                     uiState.monitorState == MonitorState.CLICKED -> MaterialTheme.colorScheme.secondary
                     uiState.monitorState == MonitorState.COOLDOWN -> MaterialTheme.colorScheme.tertiary
@@ -259,6 +261,8 @@ private fun HeroStatusHeader(
 
     val statusText =
         when {
+            uiState.monitorState == MonitorState.CAPTURE_STOPPED ->
+                stringResource(R.string.overlay_status_capture_stopped)
             uiState.monitorState == MonitorState.ERROR -> stringResource(R.string.monitor_state_error)
             uiState.isPanelRunning && uiState.isPanelPaused -> stringResource(R.string.overlay_status_paused)
             uiState.isPanelRunning ->
@@ -267,6 +271,8 @@ private fun HeroStatusHeader(
                     MonitorState.SCANNING -> stringResource(R.string.monitor_state_scanning)
                     MonitorState.CLICKED -> stringResource(R.string.monitor_state_clicked)
                     MonitorState.COOLDOWN -> stringResource(R.string.monitor_state_cooldown)
+                    MonitorState.CAPTURE_STOPPED ->
+                        stringResource(R.string.overlay_status_capture_stopped)
                     MonitorState.ERROR -> stringResource(R.string.monitor_state_error)
                 }
             uiState.permissions.allGranted -> stringResource(R.string.status_ready)
@@ -543,7 +549,8 @@ private fun TessDataStatusStrip(
 private fun MonitorStatusDetailStrip(info: MonitorStatusInfo) {
     val detailText =
         when (info.state) {
-            MonitorState.ERROR -> info.errorMessage
+            MonitorState.ERROR,
+            MonitorState.CAPTURE_STOPPED -> info.errorMessage
             MonitorState.CLICKED ->
                 if (info.lastRuleName != null && info.lastClickX != null && info.lastClickY != null) {
                     stringResource(
@@ -570,7 +577,8 @@ private fun MonitorStatusDetailStrip(info: MonitorStatusInfo) {
 
     val tint =
         when (info.state) {
-            MonitorState.ERROR -> MaterialTheme.colorScheme.error
+            MonitorState.ERROR,
+            MonitorState.CAPTURE_STOPPED -> MaterialTheme.colorScheme.error
             MonitorState.COOLDOWN -> MaterialTheme.colorScheme.tertiary
             else -> MaterialTheme.colorScheme.secondary
         }

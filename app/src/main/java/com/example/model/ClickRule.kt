@@ -15,15 +15,21 @@ data class ClickRule(
     val isEnabled: Boolean = true,
     val templatePath: String? = null,
     val matchThreshold: Float = DEFAULT_MATCH_THRESHOLD,
+    val lastTriggeredAt: Long = 0L,
 ) {
     val isTemplateRule: Boolean
         get() = !templatePath.isNullOrBlank()
+
+    fun isOnCooldown(nowMs: Long, externalLastTriggeredAt: Long = 0L): Boolean {
+        val last = maxOf(lastTriggeredAt, externalLastTriggeredAt)
+        return last > 0L && (nowMs - last) < cooldownMs
+    }
 
     companion object {
         const val DEFAULT_COOLDOWN_MS: Long = 3000L
         const val MIN_COOLDOWN_MS: Long = 200L
         const val MAX_COOLDOWN_MS: Long = 60_000L
-        const val DEFAULT_MATCH_THRESHOLD: Float = 0.68f
+        const val DEFAULT_MATCH_THRESHOLD: Float = 0.62f
         const val MIN_MATCH_THRESHOLD: Float = 0.50f
         const val MAX_MATCH_THRESHOLD: Float = 0.95f
     }

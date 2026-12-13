@@ -97,6 +97,7 @@
     <string name="overlay_status_searching">Поиск…</string>
     <string name="overlay_status_searching_count">Поиск (%1$d прав.)…</string>
     <string name="overlay_status_paused">Пауза</string>
+    <string name="overlay_status_capture_stopped">Захват остановлен</string>
     <string name="overlay_status_clicked_target">Клик: %1$s</string>
     <string name="overlay_status_cooldown_target">Клик: %1$s</string>
     <string name="overlay_btn_start">Старт</string>

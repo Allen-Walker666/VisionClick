@@ -190,7 +190,7 @@ class TemplateMatcher {
         if (maxX < 0 || maxY < 0) return emptyList()
 
         val samples = template.coarseSamples
-        val maxAllowedDiff = ((1f - minSimilarity) * samples.size * 3f * 255f).toInt()
+        val maxAllowedMismatches = ((1f - minSimilarity) * samples.size).toInt()
         val bestScores = ArrayList<Triple<Int, Int, Float>>(TOP_CANDIDATES_LIMIT + 1)
 
         var y = 0
@@ -204,7 +204,7 @@ class TemplateMatcher {
                         originX = x,
                         originY = y,
                         samples = samples,
-                        maxAllowedDiff = maxAllowedDiff,
+                        maxAllowedMismatches = maxAllowedMismatches,
                     )
                 if (similarity >= minSimilarity) {
                     val nativeX = (x * coarseFrame.scaleX).toInt()
@@ -269,7 +269,7 @@ class TemplateMatcher {
         screenBitmap.getPixels(patchPixels, 0, patchW, searchMinX, searchMinY, patchW, patchH)
 
         val samples = template.fineSamples
-        val maxAllowedDiff = ((1f - threshold) * samples.size * 3f * 255f).toInt()
+        val maxAllowedMismatches = ((1f - threshold) * samples.size).toInt()
         var bestScore = threshold - 0.0001f
         var bestX = -1
         var bestY = -1
@@ -287,7 +287,7 @@ class TemplateMatcher {
                         originX = localX,
                         originY = localY,
                         samples = samples,
-                        maxAllowedDiff = maxAllowedDiff,
+                        maxAllowedMismatches = maxAllowedMismatches,
                     )
                 if (score > bestScore) {
                     val absX = searchMinX + localX
@@ -325,6 +325,7 @@ class TemplateMatcher {
         private const val TOP_CANDIDATES_LIMIT = 3
         private const val MAX_COARSE_SAMPLES = 64
         private const val MAX_FINE_SAMPLES = 120
+        const val RGB_CHANNEL_TOLERANCE = 40
 
         private fun buildSampleGrid(
             pixels: IntArray,
@@ -369,28 +370,40 @@ class TemplateMatcher {
             return samples
         }
 
+        /**
+         * Evaluates pixel similarity by counting sampled pixels whose R, G, and B channels
+         * each stay within [RGB_CHANNEL_TOLERANCE] (<= 40) of the template pixel.
+         */
         private fun evaluateSamples(
             pixels: IntArray,
             stride: Int,
             originX: Int,
             originY: Int,
             samples: List<SamplePoint>,
-            maxAllowedDiff: Int,
+            maxAllowedMismatches: Int,
         ): Float {
-            var totalDiff = 0
+            var matched = 0
+            var mismatched = 0
             for (i in samples.indices) {
                 val sample = samples[i]
                 val pixel = pixels[(originY + sample.dy) * stride + (originX + sample.dx)]
                 val r = (pixel ushr 16) and 0xFF
                 val g = (pixel ushr 8) and 0xFF
                 val b = pixel and 0xFF
-                totalDiff += abs(r - sample.r) + abs(g - sample.g) + abs(b - sample.b)
-                if (totalDiff > maxAllowedDiff) {
-                    return 0f
+                if (
+                    abs(r - sample.r) <= RGB_CHANNEL_TOLERANCE &&
+                        abs(g - sample.g) <= RGB_CHANNEL_TOLERANCE &&
+                        abs(b - sample.b) <= RGB_CHANNEL_TOLERANCE
+                ) {
+                    matched++
+                } else {
+                    mismatched++
+                    if (mismatched > maxAllowedMismatches) {
+                        return 0f
+                    }
                 }
             }
-            val maxDiff = samples.size * 3f * 255f
-            return (1f - totalDiff / maxDiff).coerceIn(0f, 1f)
+            return (matched.toFloat() / samples.size.toFloat()).coerceIn(0f, 1f)
         }
 
         /**
@@ -404,14 +417,14 @@ class TemplateMatcher {
             templateWidth: Int,
             templateHeight: Int,
             stepPx: Int = 4,
-            threshold: Float = 0.68f,
+            threshold: Float = 0.62f,
             ignoredBounds: PixelBounds? = null,
         ): TemplateMatchResult? {
             if (templateWidth > screenWidth || templateHeight > screenHeight) return null
             val samples = buildSampleGrid(templatePixels, templateWidth, templateHeight, MAX_FINE_SAMPLES)
             if (samples.isEmpty()) return null
 
-            val maxAllowedDiff = ((1f - threshold) * samples.size * 3f * 255f).toInt()
+            val maxAllowedMismatches = ((1f - threshold) * samples.size).toInt()
             val maxX = screenWidth - templateWidth
             val maxY = screenHeight - templateHeight
             val safeStep = stepPx.coerceAtLeast(1)
@@ -431,7 +444,7 @@ class TemplateMatcher {
                             originX = x,
                             originY = y,
                             samples = samples,
-                            maxAllowedDiff = maxAllowedDiff,
+                            maxAllowedMismatches = maxAllowedMismatches,
                         )
                     if (score > bestScore) {
                         val centerX = x + templateWidth * 0.5f

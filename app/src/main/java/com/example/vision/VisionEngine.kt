@@ -105,6 +105,8 @@ class VisionEngine(
         activeRules: List<ClickRule>,
         ignoredBitmapBounds: PixelBounds? = null,
         extraRegions: List<RecognizedTextRegion> = emptyList(),
+        ruleLastTriggeredAt: Map<String, Long> = emptyMap(),
+        nowMs: Long = System.currentTimeMillis(),
     ): VisionMatch? {
         val enabledRules =
             activeRules.filter { it.isEnabled && (it.isTemplateRule || it.actionText.isNotBlank()) }
@@ -146,6 +148,8 @@ class VisionEngine(
             rules = enabledRules,
             ignoredBounds = ignoredBitmapBounds,
             fastTextRegions = extraRegions,
+            ruleLastTriggeredAt = ruleLastTriggeredAt,
+            nowMs = nowMs,
             loadFullTextRegions = { getCombinedTextRegions() },
             findTemplateMatch = { rule ->
                 val path = rule.templatePath ?: return@evaluateRulesInOrder null
@@ -297,7 +301,7 @@ class VisionEngine(
         iterator.begin()
         do {
             val confidence = iterator.confidence(level)
-            if (confidence <= MIN_OCR_CONFIDENCE) continue
+            if (confidence < MIN_OCR_CONFIDENCE) continue
 
             val rawText = iterator.getUTF8Text(level) ?: continue
             val cleaned = rawText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
@@ -358,6 +362,7 @@ class VisionEngine(
                     colorFilter = ColorMatrixColorFilter(grayscale)
                 }
             canvas.drawBitmap(scaled, 0f, 0f, paint)
+            applyGentleSharpenInPlace(processed)
             return processed
         } catch (ex: Exception) {
             if (!processed.isRecycled) processed.recycle()
@@ -367,6 +372,40 @@ class VisionEngine(
                 scaled.recycle()
             }
         }
+    }
+
+    /**
+     * Lightweight 3x3 unsharp-mask pass on the grayscale luminance channel so stylized gradient
+     * buttons (e.g. «Испытание») retain crisp glyph edges for Tesseract OCR.
+     */
+    private fun applyGentleSharpenInPlace(bitmap: Bitmap) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 3 || h < 3) return
+
+        val src = IntArray(w * h)
+        bitmap.getPixels(src, 0, w, 0, 0, w, h)
+        val dst = src.copyOf()
+
+        for (y in 1 until h - 1) {
+            val rowOffset = y * w
+            val upOffset = (y - 1) * w
+            val downOffset = (y + 1) * w
+            for (x in 1 until w - 1) {
+                val idx = rowOffset + x
+                val c = src[idx] and 0xFF
+                val neighbors =
+                    (src[idx - 1] and 0xFF) +
+                        (src[idx + 1] and 0xFF) +
+                        (src[upOffset + x] and 0xFF) +
+                        (src[downOffset + x] and 0xFF)
+                // Blended 3x3 sharpening (~50% unsharp mask: c + 0.5 * (4*c - neighbors))
+                val sharpened = (c + ((4 * c - neighbors) shr 1)).coerceIn(0, 255)
+                dst[idx] = (0xFF shl 24) or (sharpened shl 16) or (sharpened shl 8) or sharpened
+            }
+        }
+
+        bitmap.setPixels(dst, 0, w, 0, 0, w, h)
     }
 
     override fun close() {
@@ -381,7 +420,7 @@ class VisionEngine(
     companion object {
         private const val TAG = "VisionEngine"
         const val OCR_TARGET_WIDTH_PX = 800
-        const val MIN_OCR_CONFIDENCE = 55f
+        const val MIN_OCR_CONFIDENCE = 30f
         private const val OCR_CONTRAST_FACTOR = 1.45f
         private const val MIN_CROSSHAIR_TEXT_LENGTH = 2
         private const val MAX_CROSSHAIR_CANDIDATES = 40
@@ -414,6 +453,8 @@ class VisionEngine(
             rules: List<ClickRule>,
             ignoredBounds: PixelBounds? = null,
             fastTextRegions: List<RecognizedTextRegion> = emptyList(),
+            ruleLastTriggeredAt: Map<String, Long> = emptyMap(),
+            nowMs: Long = System.currentTimeMillis(),
             loadFullTextRegions: suspend () -> List<RecognizedTextRegion>,
             findTemplateMatch: (ClickRule) -> TemplateMatchResult?,
         ): VisionMatch? {
@@ -433,6 +474,7 @@ class VisionEngine(
 
             for (rule in rules) {
                 if (!rule.isEnabled) continue
+                if (rule.isOnCooldown(nowMs, ruleLastTriggeredAt[rule.id] ?: 0L)) continue
 
                 if (rule.isTemplateRule) {
                     val triggerQuery = rule.triggerText.trim()

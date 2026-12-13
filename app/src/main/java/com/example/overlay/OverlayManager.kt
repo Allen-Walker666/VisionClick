@@ -151,6 +151,7 @@ class OverlayManager(
             ) {
                 if (!isCrosshairScanning) {
                     setCrosshairScanning(true)
+                    setTemporarilyHidden(true)
                     onRequestCrosshairScan()
                 }
             }
@@ -319,9 +320,9 @@ class OverlayManager(
      * Returns the current screen-space rectangle of the floating control panel,
      * or null if the panel is hidden or not attached.
      */
-    fun getOverlayScreenBounds(): Rect? {
+    fun getOverlayScreenBounds(includeHidden: Boolean = false): Rect? {
         val view = panelView ?: return null
-        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+        if ((!includeHidden && view.visibility != View.VISIBLE) || view.width <= 0 || view.height <= 0) {
             return null
         }
         val location = IntArray(2)
@@ -521,6 +522,7 @@ class OverlayManager(
             ) {
                 dismissCrosshairPicker()
                 setCrosshairScanning(true)
+                setTemporarilyHidden(true)
                 onRequestCrosshairScan()
             }
 
@@ -746,6 +748,7 @@ class OverlayManager(
     ) {
         val dotColor =
             when {
+                state == MonitorState.CAPTURE_STOPPED -> Color.parseColor("#FF5C72")
                 paused -> Color.parseColor("#FFB74D")
                 state == MonitorState.SCANNING -> Color.parseColor("#00E676")
                 state == MonitorState.CLICKED -> Color.parseColor("#18FFFF")
@@ -760,6 +763,8 @@ class OverlayManager(
 
         val label =
             when {
+                state == MonitorState.CAPTURE_STOPPED ->
+                    context.getString(R.string.overlay_status_capture_stopped)
                 paused -> context.getString(R.string.overlay_status_paused)
                 state == MonitorState.SCANNING ->
                     if (info.activeRulesCount > 0) {
