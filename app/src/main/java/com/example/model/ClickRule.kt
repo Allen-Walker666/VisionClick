@@ -29,7 +29,7 @@ data class ClickRule(
         const val DEFAULT_COOLDOWN_MS: Long = 3000L
         const val MIN_COOLDOWN_MS: Long = 200L
         const val MAX_COOLDOWN_MS: Long = 60_000L
-        const val DEFAULT_MATCH_THRESHOLD: Float = 0.62f
+        const val DEFAULT_MATCH_THRESHOLD: Float = 0.82f
         const val MIN_MATCH_THRESHOLD: Float = 0.50f
         const val MAX_MATCH_THRESHOLD: Float = 0.95f
     }

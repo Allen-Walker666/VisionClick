@@ -234,6 +234,7 @@ fun SmartClickerScreen(
                 onUpdateRule(updated)
                 editingRule = null
             },
+            onResetGateZones = onResetGateZones,
         )
     }
 

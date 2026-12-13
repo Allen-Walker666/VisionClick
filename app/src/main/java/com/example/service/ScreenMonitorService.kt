@@ -39,6 +39,8 @@ import com.example.overlay.OverlayManager
 import com.example.vision.DetectedScreenText
 import com.example.vision.GateDetectionResult
 import com.example.vision.GateDetector
+import com.example.vision.PendingClickTarget
+import com.example.vision.TargetStabilityTracker
 import com.example.vision.TessDataManager
 import com.example.vision.VisionEngine
 import java.io.File
@@ -97,6 +99,7 @@ class ScreenMonitorService : Service() {
     private val captureLock = Any()
     private val frameCacheLock = Any()
     private val ruleLastTriggeredAt = ConcurrentHashMap<String, Long>()
+    private val stabilityTracker = TargetStabilityTracker()
 
     private lateinit var ruleRepository: RuleRepository
     private lateinit var gateConfigRepository: GateConfigRepository
@@ -123,6 +126,7 @@ class ScreenMonitorService : Service() {
                 Log.w(TAG, "MediaProjection stopped/revoked by system")
                 if (isStoppingManually) return
                 releaseCaptureSession(clearCachedFrame = false)
+                stabilityTracker.reset()
                 _isPaused.value = true
                 publishState(
                     state = MonitorState.CAPTURE_STOPPED,
@@ -363,6 +367,7 @@ class ScreenMonitorService : Service() {
                 while (isActive) {
                     val interactiveOverlayOpen = overlayManager?.isInteractiveOverlayOpen == true
                     if (_isPaused.value || isCrosshairCapturing || interactiveOverlayOpen) {
+                        stabilityTracker.reset()
                         if (_isPaused.value && _monitorState.value != MonitorState.IDLE) {
                             publishState(MonitorState.IDLE)
                         }
@@ -373,6 +378,7 @@ class ScreenMonitorService : Service() {
                     val enabledRules = ruleRepository.getEnabledRules()
                     val gateConfig = gateConfigRepository.getConfig()
                     if (enabledRules.isEmpty() && !gateConfig.isEnabled) {
+                        stabilityTracker.reset()
                         if (
                             _monitorState.value != MonitorState.IDLE ||
                                 _statusInfo.value.activeRulesCount != 0
@@ -398,12 +404,19 @@ class ScreenMonitorService : Service() {
                             overlayManager?.getOverlayScreenBounds()
                         }
 
-                    val frameBitmap = acquireLatestFrameBitmap()
+                    val freshFrame = acquireLatestFrameBitmap()
+                    val frameBitmap =
+                        if (freshFrame != null) {
+                            cacheValidFrame(freshFrame)
+                            freshFrame
+                        } else {
+                            copyLastValidFrame()
+                        }
                     if (frameBitmap == null) {
+                        stabilityTracker.reset()
                         delay(SCAN_INTERVAL_MS)
                         continue
                     }
-                    cacheValidFrame(frameBitmap)
 
                     val nowMs = System.currentTimeMillis()
                     var gateMatch: GateDetectionResult? = null
@@ -474,6 +487,19 @@ class ScreenMonitorService : Service() {
                                 screenWidth = realScreenWidth,
                                 screenHeight = realScreenHeight,
                             )
+
+                        val gateCandidate =
+                            PendingClickTarget.Gate(
+                                leftTier = gateMatch.left.tier,
+                                rightTier = gateMatch.right.tier,
+                                winnerIsLeft = gateMatch.winnerIsLeft,
+                                centerX = realX,
+                                centerY = realY,
+                            )
+                        if (!stabilityTracker.submitAndConfirm(gateCandidate)) {
+                            delay(SCAN_INTERVAL_MS)
+                            continue
+                        }
 
                         val accessibilityService = SmartClickAccessibilityService.instance
                         if (accessibilityService == null) {
@@ -554,6 +580,17 @@ class ScreenMonitorService : Service() {
                                 screenHeight = realScreenHeight,
                             )
 
+                        val ruleCandidate =
+                            PendingClickTarget.Rule(
+                                ruleId = ruleMatch.rule.id,
+                                centerX = realX,
+                                centerY = realY,
+                            )
+                        if (!stabilityTracker.submitAndConfirm(ruleCandidate)) {
+                            delay(SCAN_INTERVAL_MS)
+                            continue
+                        }
+
                         val matchedActionLabel =
                             ruleMatch.matchedActionText.ifBlank { ruleMatch.rule.name }
                         val accessibilityService = SmartClickAccessibilityService.instance
@@ -625,6 +662,7 @@ class ScreenMonitorService : Service() {
                         )
                         delay(SCAN_INTERVAL_MS)
                     } else {
+                        stabilityTracker.submitAndConfirm(null)
                         delay(SCAN_INTERVAL_MS)
                     }
                 }
@@ -1106,6 +1144,7 @@ class ScreenMonitorService : Service() {
         releaseCaptureSession(clearCachedFrame = true)
         ruleLastTriggeredAt.clear()
         lastGateTriggeredAt = 0L
+        stabilityTracker.reset()
         overlayManager?.destroy()
         overlayManager = null
         runCatching { visionEngine?.close() }

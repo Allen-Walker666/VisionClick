@@ -41,9 +41,9 @@ data class GateConfig(
         const val MAX_COOLDOWN_MS = 30_000L
         const val MIN_NORMALIZED_EXTENT = 0.05f
 
-        fun defaultLeftGateRect(): RectF = RectF(0.12f, 0.30f, 0.46f, 0.65f)
+        fun defaultLeftGateRect(): RectF = RectF(0.14f, 0.34f, 0.45f, 0.53f)
 
-        fun defaultRightGateRect(): RectF = RectF(0.54f, 0.30f, 0.88f, 0.65f)
+        fun defaultRightGateRect(): RectF = RectF(0.55f, 0.34f, 0.86f, 0.53f)
 
         fun sanitizeNormalizedRect(rect: RectF, fallback: RectF): RectF {
             if (
@@ -91,31 +91,33 @@ data class GateDetectionResult(
 )
 
 /**
- * Analyzes left and right gate regions using HSV color classification and top-25% star brightness
- * scoring to automatically choose the highest-priority gate.
+ * Analyzes left and right gate regions using strict neon HSV color thresholds, 4-corner solid
+ * background rejection, strict tier-rank comparison, and top-third golden star tie-breaking.
  */
 object GateDetector {
 
     private const val SAMPLE_STEP_PX = 4
-    private const val MIN_DOMINANT_AREA_RATIO = 0.08f
-    private const val TOP_STAR_BAND_FRACTION = 0.25f
+    const val MIN_DOMINANT_AREA_RATIO = 0.035f
+    const val TOP_STAR_BAND_FRACTION = 1f / 3f
     private const val MAX_STAR_SCORE = 50f
+    private const val SOLID_BACKGROUND_CORNER_LIMIT = 3
 
     /**
-     * Classifies a single ARGB pixel into its [GateTier] based on HSV thresholds.
+     * Classifies a single ARGB pixel into its [GateTier] using high-saturation & high-brightness
+     * neon thresholds so sky, ground, wood menus, and chat elements are rejected.
      */
     fun classifyTierFromHsv(hue: Float, saturation: Float, value: Float): GateTier {
         return when {
-            hue in 175f..225f && saturation >= 0.28f && value >= 0.55f -> GateTier.DIAMOND
-            hue in 8f..37f && saturation >= 0.50f && value >= 0.45f -> GateTier.ORANGE
-            hue in 38f..58f && saturation >= 0.45f && value >= 0.50f -> GateTier.GOLD
-            hue in 255f..315f && saturation >= 0.30f && value >= 0.25f -> GateTier.PURPLE
+            hue in 180f..220f && saturation >= 0.55f && value >= 0.75f -> GateTier.DIAMOND
+            hue in 10f..38f && saturation >= 0.70f && value >= 0.70f -> GateTier.ORANGE
+            hue in 43f..62f && saturation >= 0.65f && value >= 0.75f -> GateTier.GOLD
+            hue in 260f..305f && saturation >= 0.60f && value >= 0.65f -> GateTier.PURPLE
             else -> GateTier.NONE
         }
     }
 
     /**
-     * Returns true if the HSV sample matches a bright golden star pixel in the top 25% of a gate.
+     * Returns true if the HSV sample matches a bright golden star pixel in the top third of a gate.
      */
     fun isStarPixelHsv(hue: Float, saturation: Float, value: Float): Boolean {
         return hue in 35f..62f && saturation >= 0.35f && value >= 0.75f
@@ -125,8 +127,13 @@ object GateDetector {
      * Evaluates both configured gate zones on [bitmap].
      *
      * Triggers ONLY when BOTH the left and right zones are recognized as valid gates
-     * (`tier != GateTier.NONE`). Returns the center coordinates of the zone with the higher
-     * `totalScore = tier.rank * 100f + starScore` along with a human-readable comparison log.
+     * (`tier != GateTier.NONE`).
+     *
+     * Comparison order:
+     * 1. Strictly compares `tier.rank` (DIAMOND > ORANGE > GOLD > PURPLE), regardless of ring
+     *    thickness or pixel count.
+     * 2. Uses `starScore` (bright golden pixels in the top third of the zone) ONLY as a tie-breaker
+     *    when `left.tier == right.tier`.
      */
     fun analyzeGates(bitmap: Bitmap, config: GateConfig): GateDetectionResult? {
         if (bitmap.isRecycled || bitmap.width < 8 || bitmap.height < 8) return null
@@ -139,7 +146,14 @@ object GateDetector {
         val rightAnalysis = analyzeZone(bitmap, safeConfig.rightGateRect, hsvBuffer) ?: return null
         if (rightAnalysis.tier == GateTier.NONE) return null
 
-        val winnerIsLeft = leftAnalysis.totalScore >= rightAnalysis.totalScore
+        val winnerIsLeft =
+            when {
+                leftAnalysis.tier.rank != rightAnalysis.tier.rank ->
+                    leftAnalysis.tier.rank > rightAnalysis.tier.rank
+                else ->
+                    leftAnalysis.starScore >= rightAnalysis.starScore
+            }
+
         val winner = if (winnerIsLeft) leftAnalysis else rightAnalysis
         val loser = if (winnerIsLeft) rightAnalysis else leftAnalysis
 
@@ -165,7 +179,8 @@ object GateDetector {
     }
 
     /**
-     * Analyzes a single normalized [zoneRect] on [bitmap] with a 4-pixel sampling stride.
+     * Analyzes a single normalized [zoneRect] on [bitmap] with a 4-pixel sampling stride,
+     * 3.5% neon-ring area threshold, and 4-corner solid-menu-background rejection.
      */
     fun analyzeZone(
         bitmap: Bitmap,
@@ -250,8 +265,17 @@ object GateDetector {
         consider(GateTier.DIAMOND, diamondCount)
 
         val dominantRatio = bestCount.toFloat() / totalSamples.toFloat()
+        val passesAreaThreshold = dominantRatio >= MIN_DOMINANT_AREA_RATIO
+
+        // Solid background guard: a real gate is an oval inside the frame, so the 4 corners of the
+        // rectangular box must NOT be flooded with the same tier color as the ring.
+        val isSolidBackgroundFill =
+            passesAreaThreshold &&
+                bestTier != GateTier.NONE &&
+                hasSolidColorCorners(pixels, zoneW, zoneH, bestTier, hsvBuffer)
+
         val resolvedTier =
-            if (dominantRatio >= MIN_DOMINANT_AREA_RATIO) {
+            if (passesAreaThreshold && !isSolidBackgroundFill) {
                 bestTier
             } else {
                 GateTier.NONE
@@ -279,5 +303,35 @@ object GateDetector {
             centerX = (leftPx + rightPx) * 0.5f,
             centerY = (topPx + bottomPx) * 0.5f,
         )
+    }
+
+    private fun hasSolidColorCorners(
+        pixels: IntArray,
+        zoneW: Int,
+        zoneH: Int,
+        candidateTier: GateTier,
+        hsvBuffer: FloatArray,
+    ): Boolean {
+        val insetX = (zoneW * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneW - 1) / 2)
+        val insetY = (zoneH * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneH - 1) / 2)
+        val rightX = (zoneW - 1 - insetX).coerceAtLeast(0)
+        val bottomY = (zoneH - 1 - insetY).coerceAtLeast(0)
+
+        val cornerPixels =
+            intArrayOf(
+                pixels[insetY * zoneW + insetX],
+                pixels[insetY * zoneW + rightX],
+                pixels[bottomY * zoneW + insetX],
+                pixels[bottomY * zoneW + rightX],
+            )
+
+        var matchingCorners = 0
+        for (pixel in cornerPixels) {
+            Color.colorToHSV(pixel, hsvBuffer)
+            if (classifyTierFromHsv(hsvBuffer[0], hsvBuffer[1], hsvBuffer[2]) == candidateTier) {
+                matchingCorners++
+            }
+        }
+        return matchingCorners >= SOLID_BACKGROUND_CORNER_LIMIT
     }
 }

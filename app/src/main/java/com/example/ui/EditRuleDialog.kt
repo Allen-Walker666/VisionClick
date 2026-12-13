@@ -9,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
@@ -16,8 +17,10 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -48,6 +51,7 @@ fun EditRuleDialog(
     rule: ClickRule,
     onDismiss: () -> Unit,
     onSaveRule: (ClickRule) -> Unit,
+    onResetGateZones: () -> Unit = {},
 ) {
     var name by rememberSaveable(rule.id) { mutableStateOf(rule.name) }
     var triggerText by rememberSaveable(rule.id) { mutableStateOf(rule.triggerText) }
@@ -62,6 +66,7 @@ fun EditRuleDialog(
         )
     }
     var attemptedSubmit by rememberSaveable(rule.id) { mutableStateOf(false) }
+    var gateFramesResetDone by rememberSaveable(rule.id) { mutableStateOf(false) }
 
     val parsedCooldown = cooldownInput.trim().toLongOrNull()
     val isCooldownValid =
@@ -242,6 +247,38 @@ fun EditRuleDialog(
                             },
                         )
                     }
+                }
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        onResetGateZones()
+                        gateFramesResetDone = true
+                    },
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("edit_rule_reset_gate_frames_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.RestartAlt,
+                        contentDescription = null,
+                    )
+                    Text(
+                        text = stringResource(R.string.gate_card_reset_zones),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+
+                if (gateFramesResetDone) {
+                    Text(
+                        text = stringResource(R.string.snackbar_gate_zones_reset),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
         },

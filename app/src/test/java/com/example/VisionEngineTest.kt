@@ -368,7 +368,7 @@ class VisionEngineTest {
             assertEquals("text_hit", match!!.rule.id)
             assertEquals(220f, match.centerX, 0.01f)
             assertEquals(730f, match.centerY, 0.01f)
-            assertEquals(0.62f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
+            assertEquals(0.82f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
             assertEquals(30f, VisionEngine.MIN_OCR_CONFIDENCE, 0.01f)
         }
 
@@ -416,7 +416,7 @@ class VisionEngineTest {
         }
 
     @Test
-    fun `templateMatcher matches animated buttons within 40 RGB channel tolerance`() {
+    fun `templateMatcher enforces strict 22 RGB channel tolerance and 0_82 default threshold`() {
         val screenW = 100
         val screenH = 100
         val screenPixels = IntArray(screenW * screenH) { 0xFF000000.toInt() }
@@ -425,13 +425,16 @@ class VisionEngineTest {
         val tplH = 24
         // Template is RGB(100, 140, 200)
         val templatePixels = IntArray(tplW * tplH) { 0xFF648CC8.toInt() }
-        // Screen button is slightly brighter/animated: RGB(135, 175, 230) -> diff (35, 35, 30) <= 40!
-        val shiftedColor = 0xFF87AFE6.toInt()
+        // Slight shift within +/-22 per channel: RGB(118, 158, 218) -> diff (18, 18, 18) <= 22
+        val subtleShiftColor = 0xFF769EDA.toInt()
         for (y in 40 until 40 + tplH) {
             for (x in 32 until 32 + tplW) {
-                screenPixels[y * screenW + x] = shiftedColor
+                screenPixels[y * screenW + x] = subtleShiftColor
             }
         }
+
+        assertEquals(22, com.example.vision.TemplateMatcher.RGB_CHANNEL_TOLERANCE)
+        assertEquals(0.82f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
 
         val match =
             com.example.vision.TemplateMatcher.matchInPixelBuffer(
@@ -442,13 +445,33 @@ class VisionEngineTest {
                 templateWidth = tplW,
                 templateHeight = tplH,
                 stepPx = 4,
-                threshold = 0.62f,
+                threshold = ClickRule.DEFAULT_MATCH_THRESHOLD,
             )
 
         assertNotNull(match)
         assertEquals(32 + tplW * 0.5f, match!!.centerX, 0.01f)
         assertEquals(40 + tplH * 0.5f, match.centerY, 0.01f)
         assertEquals(1.0f, match.similarity, 0.01f)
+
+        // Larger shift outside +/-22 per channel: RGB(135, 175, 230) -> diff (35, 35, 30) > 22 -> MUST NOT match
+        val shiftedOutsideTolerance = 0xFF87AFE6.toInt()
+        for (y in 40 until 40 + tplH) {
+            for (x in 32 until 32 + tplW) {
+                screenPixels[y * screenW + x] = shiftedOutsideTolerance
+            }
+        }
+        val rejected =
+            com.example.vision.TemplateMatcher.matchInPixelBuffer(
+                screenPixels = screenPixels,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                templatePixels = templatePixels,
+                templateWidth = tplW,
+                templateHeight = tplH,
+                stepPx = 4,
+                threshold = ClickRule.DEFAULT_MATCH_THRESHOLD,
+            )
+        assertNull(rejected)
     }
 
     @Test

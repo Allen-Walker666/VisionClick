@@ -235,10 +235,10 @@ class GateCalibrationView(
         canvas.drawRoundRect(rect, cornerRadius, cornerRadius, fillPaint)
         canvas.drawRoundRect(rect, cornerRadius, cornerRadius, borderPaint)
 
-        // Subtle dashed horizontal indicator showing top 25% star-scoring band.
-        val starBandY = rect.top + rect.height() * 0.25f
+        // Subtle dashed horizontal indicator showing top-third star tie-breaker band.
+        val starBandY = rect.top + rect.height() * com.example.vision.GateDetector.TOP_STAR_BAND_FRACTION
         canvas.drawLine(rect.left + 6f * density, starBandY, rect.right - 6f * density, starBandY, starBandLinePaint)
-        canvas.drawText("★ 25%", rect.left + 8f * density, starBandY - 4f * density, starHintPaint)
+        canvas.drawText("★ 1/3", rect.left + 8f * density, starBandY - 4f * density, starHintPaint)
 
         // Center click target dot.
         canvas.drawCircle(rect.centerX(), rect.centerY(), 4f * density, centerDotPaint)

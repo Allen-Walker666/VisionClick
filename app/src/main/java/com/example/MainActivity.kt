@@ -262,7 +262,15 @@ class MainActivity : ComponentActivity() {
                         onRetryTessDataDownload = viewModel::retryTessDataDownload,
                         onToggleGateAutoSelect = viewModel::setGateAutoSelectEnabled,
                         onGateCooldownChange = viewModel::setGateCooldownMs,
-                        onResetGateZones = viewModel::resetGateZones,
+                        onResetGateZones = {
+                            viewModel.resetGateZones()
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    message = getString(R.string.snackbar_gate_zones_reset),
+                                    duration = SnackbarDuration.Short,
+                                )
+                            }
+                        },
                     )
                 }
             }

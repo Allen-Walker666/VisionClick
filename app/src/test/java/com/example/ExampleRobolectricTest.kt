@@ -65,7 +65,7 @@ class ExampleRobolectricTest {
         val stored = repo.getRules().first { it.id == templateRule.id }
         assertTrue(stored.isTemplateRule)
         assertEquals(dummyTemplate.absolutePath, stored.templatePath)
-        assertEquals(0.62f, stored.matchThreshold, 0.001f)
+        assertEquals(0.82f, stored.matchThreshold, 0.001f)
 
         repo.updateRuleThreshold(templateRule.id, 0.99f)
         assertEquals(0.95f, repo.getRules().first { it.id == templateRule.id }.matchThreshold, 0.001f)

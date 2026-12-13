@@ -9,6 +9,9 @@ import com.example.data.GateConfigRepository
 import com.example.vision.GateConfig
 import com.example.vision.GateDetector
 import com.example.vision.GateTier
+import com.example.vision.PendingClickTarget
+import com.example.vision.TargetStabilityTracker
+import kotlin.math.pow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,30 +27,54 @@ import org.robolectric.annotation.Config
 class GateDetectorTest {
 
     @Test
-    fun `classifyTierFromHsv respects exact HSV priority ranges`() {
-        assertEquals(GateTier.PURPLE, GateDetector.classifyTierFromHsv(285f, 0.50f, 0.50f))
-        assertEquals(GateTier.GOLD, GateDetector.classifyTierFromHsv(48f, 0.65f, 0.85f))
-        assertEquals(GateTier.ORANGE, GateDetector.classifyTierFromHsv(22f, 0.80f, 0.80f))
-        assertEquals(GateTier.DIAMOND, GateDetector.classifyTierFromHsv(200f, 0.45f, 0.85f))
-        // Out of range / desaturated gray -> NONE
-        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(120f, 0.80f, 0.80f))
-        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(200f, 0.10f, 0.90f))
+    fun `classifyTierFromHsv enforces high-saturation neon thresholds and rejects dull backgrounds`() {
+        assertEquals(GateTier.PURPLE, GateDetector.classifyTierFromHsv(285f, 0.75f, 0.80f))
+        assertEquals(GateTier.GOLD, GateDetector.classifyTierFromHsv(50f, 0.80f, 0.90f))
+        assertEquals(GateTier.ORANGE, GateDetector.classifyTierFromHsv(24f, 0.85f, 0.85f))
+        assertEquals(GateTier.DIAMOND, GateDetector.classifyTierFromHsv(200f, 0.70f, 0.90f))
+
+        // Dull sky blue (low saturation), brown/wood (low sat/val), and pale yellow must be NONE
+        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(200f, 0.35f, 0.85f))
+        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(28f, 0.55f, 0.50f))
+        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(50f, 0.50f, 0.65f))
+        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(280f, 0.40f, 0.55f))
     }
 
     @Test
-    fun `analyzeGates chooses higher tier gate and builds comparison log`() {
+    fun `analyzeGates rejects solid menu background fill when corners match ring color`() {
+        val width = 400
+        val height = 400
+        val config = GateConfig()
+        val bitmap = createFilledBitmap(width, height, Color.rgb(18, 22, 28))
+
+        // Solid menu panels completely filling both zones (including all 4 corners) -> MUST BE REJECTED
+        val neonOrange = Color.HSVToColor(floatArrayOf(24f, 0.90f, 0.90f))
+        val neonGold = Color.HSVToColor(floatArrayOf(50f, 0.90f, 0.90f))
+        fillRelativeRect(bitmap, config.leftGateRect, neonOrange)
+        fillRelativeRect(bitmap, config.rightGateRect, neonGold)
+
+        val result = GateDetector.analyzeGates(bitmap, config)
+        bitmap.recycle()
+
+        assertNull(result)
+    }
+
+    @Test
+    fun `analyzeGates detects oval neon gate rings with dark interior and picks strictly higher tier rank`() {
         val width = 400
         val height = 400
         val config = GateConfig()
         val bitmap = createFilledBitmap(width, height, Color.rgb(20, 24, 30))
 
-        // Left gate: Purple (Hue 280, Sat 0.65, Val 0.65)
-        val purpleColor = Color.HSVToColor(floatArrayOf(280f, 0.65f, 0.65f))
-        fillRelativeRect(bitmap, config.leftGateRect, purpleColor)
+        // Left: thick Purple ring + lots of bright golden stars in top third
+        val purpleNeon = Color.HSVToColor(floatArrayOf(285f, 0.85f, 0.85f))
+        drawOvalGateRing(bitmap, config.leftGateRect, purpleNeon, ringThicknessFraction = 0.24f)
+        val starGold = Color.HSVToColor(floatArrayOf(52f, 0.60f, 0.95f))
+        drawTopThirdStars(bitmap, config.leftGateRect, starGold)
 
-        // Right gate: Gold (Hue 48, Sat 0.75, Val 0.85)
-        val goldColor = Color.HSVToColor(floatArrayOf(48f, 0.75f, 0.85f))
-        fillRelativeRect(bitmap, config.rightGateRect, goldColor)
+        // Right: thinner Gold ring with NO stars -> MUST still beat Purple strictly by tier.rank!
+        val goldNeon = Color.HSVToColor(floatArrayOf(50f, 0.85f, 0.92f))
+        drawOvalGateRing(bitmap, config.rightGateRect, goldNeon, ringThicknessFraction = 0.12f)
 
         val result = GateDetector.analyzeGates(bitmap, config)
         bitmap.recycle()
@@ -66,16 +93,16 @@ class GateDetectorTest {
     }
 
     @Test
-    fun `analyzeGates prefers Diamond over Orange`() {
+    fun `analyzeGates prefers thin Diamond ring over thick Orange ring`() {
         val width = 400
         val height = 400
         val config = GateConfig()
         val bitmap = createFilledBitmap(width, height, Color.BLACK)
 
-        val diamondColor = Color.HSVToColor(floatArrayOf(195f, 0.45f, 0.90f))
-        val orangeColor = Color.HSVToColor(floatArrayOf(24f, 0.85f, 0.85f))
-        fillRelativeRect(bitmap, config.leftGateRect, diamondColor)
-        fillRelativeRect(bitmap, config.rightGateRect, orangeColor)
+        val diamondNeon = Color.HSVToColor(floatArrayOf(198f, 0.72f, 0.92f))
+        val orangeNeon = Color.HSVToColor(floatArrayOf(22f, 0.90f, 0.90f))
+        drawOvalGateRing(bitmap, config.leftGateRect, diamondNeon, ringThicknessFraction = 0.12f)
+        drawOvalGateRing(bitmap, config.rightGateRect, orangeNeon, ringThicknessFraction = 0.25f)
 
         val result = GateDetector.analyzeGates(bitmap, config)
         bitmap.recycle()
@@ -88,21 +115,19 @@ class GateDetectorTest {
     }
 
     @Test
-    fun `analyzeGates breaks same-tier tie using top 25 percent bright golden stars`() {
+    fun `analyzeGates uses top-third golden stars as tie-breaker when both gates share the same tier`() {
         val width = 400
         val height = 400
         val config = GateConfig()
         val bitmap = createFilledBitmap(width, height, Color.BLACK)
 
-        val purpleColor = Color.HSVToColor(floatArrayOf(285f, 0.60f, 0.60f))
-        fillRelativeRect(bitmap, config.leftGateRect, purpleColor)
-        fillRelativeRect(bitmap, config.rightGateRect, purpleColor)
+        val purpleNeon = Color.HSVToColor(floatArrayOf(282f, 0.85f, 0.85f))
+        drawOvalGateRing(bitmap, config.leftGateRect, purpleNeon, ringThicknessFraction = 0.16f)
+        drawOvalGateRing(bitmap, config.rightGateRect, purpleNeon, ringThicknessFraction = 0.16f)
 
-        // Paint bright golden stars in the top 25% of the RIGHT gate
-        val starColor = Color.HSVToColor(floatArrayOf(50f, 0.70f, 0.95f))
-        val r = config.rightGateRect
-        val starBand = RectF(r.left, r.top, r.right, r.top + r.height() * 0.22f)
-        fillRelativeRect(bitmap, starBand, starColor)
+        // Bright golden stars in top third of the RIGHT gate
+        val starColor = Color.HSVToColor(floatArrayOf(50f, 0.55f, 0.95f))
+        drawTopThirdStars(bitmap, config.rightGateRect, starColor)
 
         val result = GateDetector.analyzeGates(bitmap, config)
         bitmap.recycle()
@@ -112,8 +137,6 @@ class GateDetectorTest {
         assertEquals(GateTier.PURPLE, result.left.tier)
         assertEquals(GateTier.PURPLE, result.right.tier)
         assertTrue(result.right.starScore > result.left.starScore)
-        assertTrue(result.right.starScore <= 50f)
-        assertTrue(result.right.totalScore > result.left.totalScore)
     }
 
     @Test
@@ -123,9 +146,8 @@ class GateDetectorTest {
         val config = GateConfig()
         val bitmap = createFilledBitmap(width, height, Color.rgb(18, 22, 28))
 
-        // Only left gate is colored; right gate stays dark background
-        val orangeColor = Color.HSVToColor(floatArrayOf(22f, 0.85f, 0.85f))
-        fillRelativeRect(bitmap, config.leftGateRect, orangeColor)
+        val orangeNeon = Color.HSVToColor(floatArrayOf(22f, 0.90f, 0.90f))
+        drawOvalGateRing(bitmap, config.leftGateRect, orangeNeon, ringThicknessFraction = 0.18f)
 
         val result = GateDetector.analyzeGates(bitmap, config)
         bitmap.recycle()
@@ -134,7 +156,42 @@ class GateDetectorTest {
     }
 
     @Test
-    fun `gateConfigRepository persists toggle cooldown and relative rects`() {
+    fun `targetStabilityTracker requires 2 consecutive identical frames before confirming`() {
+        val tracker = TargetStabilityTracker(coordinateTolerancePx = 40f)
+
+        val gateFrame1 =
+            PendingClickTarget.Gate(
+                leftTier = GateTier.PURPLE,
+                rightTier = GateTier.DIAMOND,
+                winnerIsLeft = false,
+                centerX = 760f,
+                centerY = 820f,
+            )
+        // Frame 1: not yet confirmed
+        assertFalse(tracker.submitAndConfirm(gateFrame1))
+
+        // Different rank on Frame 2 -> resets, still not confirmed
+        val gateChangedRank = gateFrame1.copy(rightTier = GateTier.ORANGE)
+        assertFalse(tracker.submitAndConfirm(gateChangedRank))
+
+        // Same rank & close coordinates on Frame 3 -> confirmed!
+        val gateConfirmed = gateChangedRank.copy(centerX = 765f, centerY = 823f)
+        assertTrue(tracker.submitAndConfirm(gateConfirmed))
+
+        // After confirmation tracker resets, so next single frame must NOT immediately re-confirm
+        assertFalse(tracker.submitAndConfirm(gateConfirmed))
+
+        // Empty frame breaks sequence
+        assertFalse(tracker.submitAndConfirm(null))
+
+        // Rule stability check
+        val rule1 = PendingClickTarget.Rule(ruleId = "retry_btn", centerX = 540f, centerY = 1600f)
+        assertFalse(tracker.submitAndConfirm(rule1))
+        assertTrue(tracker.submitAndConfirm(rule1.copy(centerX = 544f, centerY = 1602f)))
+    }
+
+    @Test
+    fun `gateConfigRepository uses raised default rects above chat and persists changes`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = GateConfigRepository.getInstance(context)
         repo.resetZonesToDefault()
@@ -144,8 +201,14 @@ class GateDetectorTest {
         val initial = repo.getConfig()
         assertTrue(initial.isEnabled)
         assertEquals(3500L, initial.cooldownMs)
-        assertEquals(0.12f, initial.leftGateRect.left, 0.001f)
-        assertEquals(0.54f, initial.rightGateRect.left, 0.001f)
+        assertEquals(0.14f, initial.leftGateRect.left, 0.001f)
+        assertEquals(0.34f, initial.leftGateRect.top, 0.001f)
+        assertEquals(0.45f, initial.leftGateRect.right, 0.001f)
+        assertEquals(0.53f, initial.leftGateRect.bottom, 0.001f)
+        assertEquals(0.55f, initial.rightGateRect.left, 0.001f)
+        assertEquals(0.34f, initial.rightGateRect.top, 0.001f)
+        assertEquals(0.86f, initial.rightGateRect.right, 0.001f)
+        assertEquals(0.53f, initial.rightGateRect.bottom, 0.001f)
 
         repo.setEnabled(false)
         repo.setCooldownMs(5000L)
@@ -161,7 +224,7 @@ class GateDetectorTest {
         assertEquals(0.92f, updated.rightGateRect.right, 0.001f)
 
         repo.resetZonesToDefault()
-        assertEquals(0.12f, repo.getConfig().leftGateRect.left, 0.001f)
+        assertEquals(0.14f, repo.getConfig().leftGateRect.left, 0.001f)
         repo.setEnabled(true)
         repo.setCooldownMs(GateConfig.DEFAULT_COOLDOWN_MS)
     }
@@ -173,11 +236,7 @@ class GateDetectorTest {
         return bitmap
     }
 
-    private fun fillRelativeRect(
-        bitmap: Bitmap,
-        relRect: RectF,
-        color: Int,
-    ) {
+    private fun fillRelativeRect(bitmap: Bitmap, relRect: RectF, color: Int) {
         val left = (relRect.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
         val top = (relRect.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
         val right = (relRect.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
@@ -186,5 +245,49 @@ class GateDetectorTest {
         val rectH = bottom - top
         val pixels = IntArray(rectW * rectH) { color }
         bitmap.setPixels(pixels, 0, rectW, left, top, rectW, rectH)
+    }
+
+    private fun drawOvalGateRing(
+        bitmap: Bitmap,
+        relRect: RectF,
+        ringColor: Int,
+        ringThicknessFraction: Float,
+    ) {
+        val left = (relRect.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val top = (relRect.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val right = (relRect.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
+        val bottom = (relRect.bottom * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
+        val rectW = right - left
+        val rectH = bottom - top
+        val pixels = IntArray(rectW * rectH)
+        bitmap.getPixels(pixels, 0, rectW, left, top, rectW, rectH)
+
+        val cx = rectW * 0.5f
+        val cy = rectH * 0.5f
+        val rxOuter = rectW * 0.42f
+        val ryOuter = rectH * 0.42f
+        val rxInner = (rxOuter * (1f - ringThicknessFraction)).coerceAtLeast(1f)
+        val ryInner = (ryOuter * (1f - ringThicknessFraction)).coerceAtLeast(1f)
+
+        for (y in 0 until rectH) {
+            for (x in 0 until rectW) {
+                val dx = x - cx
+                val dy = y - cy
+                val outerDist = (dx / rxOuter).pow(2) + (dy / ryOuter).pow(2)
+                val innerDist = (dx / rxInner).pow(2) + (dy / ryInner).pow(2)
+                if (outerDist <= 1.0f && innerDist >= 1.0f) {
+                    pixels[y * rectW + x] = ringColor
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, rectW, left, top, rectW, rectH)
+    }
+
+    private fun drawTopThirdStars(bitmap: Bitmap, relRect: RectF, starColor: Int) {
+        val centerL = relRect.left + relRect.width() * 0.25f
+        val centerR = relRect.right - relRect.width() * 0.25f
+        val bandTop = relRect.top + relRect.height() * 0.08f
+        val bandBottom = relRect.top + relRect.height() * 0.26f
+        fillRelativeRect(bitmap, RectF(centerL, bandTop, centerR, bandBottom), starColor)
     }
 }

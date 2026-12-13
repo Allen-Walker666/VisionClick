@@ -167,7 +167,8 @@
     <string name="gate_card_cooldown_value">%1$d мс</string>
     <string name="gate_card_zones_summary">Зоны: Л (%1$d%%–%2$d%%) • П (%3$d%%–%4$d%%)</string>
     <string name="gate_card_calibration_tip">Наведение рамок поверх игры — кнопка «Врата» на панели</string>
-    <string name="gate_card_reset_zones">Сбросить зоны</string>
+    <string name="gate_card_reset_zones">Сбросить рамки врат</string>
+    <string name="snackbar_gate_zones_reset">Рамки врат сброшены к стандартным (выше чата)</string>
     <string name="gate_card_decrease_cooldown_cd">Уменьшить задержку врат</string>
     <string name="gate_card_increase_cooldown_cd">Увеличить задержку врат</string>
 </resources>

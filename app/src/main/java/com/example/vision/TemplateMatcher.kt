@@ -325,7 +325,7 @@ class TemplateMatcher {
         private const val TOP_CANDIDATES_LIMIT = 3
         private const val MAX_COARSE_SAMPLES = 64
         private const val MAX_FINE_SAMPLES = 120
-        const val RGB_CHANNEL_TOLERANCE = 40
+        const val RGB_CHANNEL_TOLERANCE = 22
 
         private fun buildSampleGrid(
             pixels: IntArray,
@@ -372,7 +372,7 @@ class TemplateMatcher {
 
         /**
          * Evaluates pixel similarity by counting sampled pixels whose R, G, and B channels
-         * each stay within [RGB_CHANNEL_TOLERANCE] (<= 40) of the template pixel.
+         * each stay within [RGB_CHANNEL_TOLERANCE] (<= 22) of the template pixel.
          */
         private fun evaluateSamples(
             pixels: IntArray,
@@ -417,7 +417,7 @@ class TemplateMatcher {
             templateWidth: Int,
             templateHeight: Int,
             stepPx: Int = 4,
-            threshold: Float = 0.62f,
+            threshold: Float = 0.82f,
             ignoredBounds: PixelBounds? = null,
         ): TemplateMatchResult? {
             if (templateWidth > screenWidth || templateHeight > screenHeight) return null
