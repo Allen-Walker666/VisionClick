@@ -39,7 +39,7 @@ jobs:
           echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "Detected VisionClick version: ${APP_VERSION}"
 
-      - name: Prepare deterministic signing keystore
+      - name: Prepare permanent signing keystore
         id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -49,27 +49,32 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
             echo "build_type=release" >> "$GITHUB_OUTPUT"
-            echo "Using custom release keystore from GitHub Secrets."
+            echo "Using permanent release keystore from GitHub Secrets."
           else
             if [ ! -f debug.keystore ]; then
               if [ -f debug.keystore.base64 ]; then
                 base64 -d debug.keystore.base64 > debug.keystore
-                echo "Restored permanent deterministic keystore from debug.keystore.base64."
+                echo "Restored permanent constant keystore from debug.keystore.base64."
               else
-                keytool -genkeypair -v \
-                  -keystore debug.keystore \
-                  -storepass android \
-                  -alias androiddebugkey \
-                  -keypass android \
-                  -keyalg RSA \
-                  -keysize 2048 \
-                  -validity 10000 \
-                  -dname "CN=VisionClick,OU=Mobile,O=VisionClick,L=Default,ST=Default,C=RU"
-                echo "Generated fallback keystore with fixed parameters."
+                echo "ERROR: debug.keystore.base64 is missing from the repository." >&2
+                exit 1
               fi
             fi
+            keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias|SHA-256" || true
             echo "build_type=debug" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Extract release notes from latest commit
+        id: changelog
+        run: |
+          mkdir -p dist
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          if [ -z "$(echo "$COMMIT_MSG" | tr -d '[:space:]')" ]; then
+            echo "Обновление VisionClick v${{ steps.ver.outputs.version }}" > dist/release_notes.md
+          else
+            printf '%s\n' "$COMMIT_MSG" > dist/release_notes.md
+          fi
+          cat dist/release_notes.md
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -103,6 +108,7 @@ jobs:
         with:
           tag_name: v${{ steps.ver.outputs.version }}
           name: VisionClick v${{ steps.ver.outputs.version }}
+          body_path: dist/release_notes.md
           files: dist/VisionClick-v${{ steps.ver.outputs.version }}.apk
-          generate_release_notes: true
+          generate_release_notes: false
           make_latest: true
