@@ -38,6 +38,15 @@ android {
       keyAlias = "androiddebugkey"
       keyPassword = "android"
     }
+    create("permanent") {
+      val keystoreFile = file("visionclick.keystore")
+      if (keystoreFile.exists()) {
+        storeFile = keystoreFile
+        storePassword = "visionclick123"
+        keyAlias = "visionclick"
+        keyPassword = "visionclick123"
+      }
+    }
   }
 
   buildTypes {
