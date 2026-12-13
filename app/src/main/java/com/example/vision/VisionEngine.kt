@@ -1,10 +1,6 @@
 package com.example.vision
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
 import com.example.model.ClickRule
@@ -153,12 +149,12 @@ class VisionEngine(
             loadFullTextRegions = { getCombinedTextRegions() },
             findTemplateMatch = { rule ->
                 val path = rule.templatePath ?: return@evaluateRulesInOrder null
-                val coarseFrame = getCoarseFrame() ?: return@evaluateRulesInOrder null
                 templateMatcher.findMatch(
                     screenBitmap = bitmap,
-                    coarseFrame = coarseFrame,
+                    coarseFrameProvider = { getCoarseFrame() },
                     templatePath = path,
                     threshold = rule.matchThreshold,
+                    originRect = rule.originRect,
                     ignoredBitmapBounds = ignoredBitmapBounds,
                 )
             },
@@ -329,8 +325,10 @@ class VisionEngine(
     }
 
     /**
-     * Scales the screen frame down to ~[OCR_TARGET_WIDTH_PX] (preserving aspect ratio) and converts
-     * it to high-contrast grayscale ARGB_8888 for fast, accurate Tesseract recognition on games.
+     * Scales the screen frame down to ~[OCR_TARGET_WIDTH_PX] (preserving aspect ratio), converts
+     * it to grayscale with adaptive luminance contrast stretching (darkening dark backgrounds and
+     * boosting bright outlined game letters), and applies a gentle 3x3 unsharp mask for crisp
+     * Russian Tesseract recognition.
      */
     private fun prepareForTesseract(source: Bitmap): Bitmap {
         val (targetW, targetH) = computeOcrDimensions(source.width, source.height)
@@ -343,26 +341,11 @@ class VisionEngine(
 
         val processed = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         try {
-            val canvas = Canvas(processed)
-            val paint =
-                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                    val grayscale = ColorMatrix().apply { setSaturation(0f) }
-                    val c = OCR_CONTRAST_FACTOR
-                    val t = (-0.5f * c + 0.5f) * 255f
-                    val contrast =
-                        ColorMatrix(
-                            floatArrayOf(
-                                c, 0f, 0f, 0f, t,
-                                0f, c, 0f, 0f, t,
-                                0f, 0f, c, 0f, t,
-                                0f, 0f, 0f, 1f, 0f,
-                            )
-                        )
-                    grayscale.postConcat(contrast)
-                    colorFilter = ColorMatrixColorFilter(grayscale)
-                }
-            canvas.drawBitmap(scaled, 0f, 0f, paint)
-            applyGentleSharpenInPlace(processed)
+            val pixels = IntArray(targetW * targetH)
+            scaled.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+            stretchContrastLuminance(pixels)
+            applyGentleSharpenInPlace(pixels, targetW, targetH)
+            processed.setPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
             return processed
         } catch (ex: Exception) {
             if (!processed.isRecycled) processed.recycle()
@@ -375,18 +358,12 @@ class VisionEngine(
     }
 
     /**
-     * Lightweight 3x3 unsharp-mask pass on the grayscale luminance channel so stylized gradient
-     * buttons (e.g. «Испытание») retain crisp glyph edges for Tesseract OCR.
+     * Lightweight 3x3 unsharp-mask pass on grayscale [pixels] so stylized outlined game buttons
+     * (e.g. «Испытание», «Повтор») retain crisp glyph edges for Tesseract OCR.
      */
-    private fun applyGentleSharpenInPlace(bitmap: Bitmap) {
-        val w = bitmap.width
-        val h = bitmap.height
+    private fun applyGentleSharpenInPlace(pixels: IntArray, w: Int, h: Int) {
         if (w < 3 || h < 3) return
-
-        val src = IntArray(w * h)
-        bitmap.getPixels(src, 0, w, 0, 0, w, h)
-        val dst = src.copyOf()
-
+        val src = pixels.copyOf()
         for (y in 1 until h - 1) {
             val rowOffset = y * w
             val upOffset = (y - 1) * w
@@ -399,13 +376,11 @@ class VisionEngine(
                         (src[idx + 1] and 0xFF) +
                         (src[upOffset + x] and 0xFF) +
                         (src[downOffset + x] and 0xFF)
-                // Blended 3x3 sharpening (~50% unsharp mask: c + 0.5 * (4*c - neighbors))
                 val sharpened = (c + ((4 * c - neighbors) shr 1)).coerceIn(0, 255)
-                dst[idx] = (0xFF shl 24) or (sharpened shl 16) or (sharpened shl 8) or sharpened
+                pixels[idx] =
+                    (0xFF shl 24) or (sharpened shl 16) or (sharpened shl 8) or sharpened
             }
         }
-
-        bitmap.setPixels(dst, 0, w, 0, 0, w, h)
     }
 
     override fun close() {
@@ -443,11 +418,76 @@ class VisionEngine(
         }
 
         /**
-         * Pure top-to-bottom rule evaluator that iterates through EVERY enabled rule independently:
-         * - Skips disabled rules without stopping.
-         * - Evaluates template rules via [findTemplateMatch] (respecting optional `triggerText`).
-         * - Evaluates text rules via [fastTextRegions] and lazily loaded [loadFullTextRegions].
-         * - Returns immediately as soon as ANY rule matches; returns null only after all rules fail.
+         * Converts ARGB [pixels] to grayscale in-place and applies adaptive 5th–95th percentile
+         * contrast stretching plus mid-point gain so dark game backgrounds deepen toward black
+         * while bright outlined Russian letters pop toward crisp white.
+         */
+        fun stretchContrastLuminance(pixels: IntArray) {
+            val count = pixels.size
+            if (count == 0) return
+
+            val hist = IntArray(256)
+            for (i in 0 until count) {
+                val p = pixels[i]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                val lum = (77 * r + 150 * g + 29 * b) shr 8
+                hist[lum]++
+                pixels[i] = lum
+            }
+
+            val lowTarget = (count * 0.05f).toInt()
+            val highTarget = (count * 0.95f).toInt().coerceAtLeast(lowTarget)
+            var cumulative = 0
+            var low = 0
+            var high = 255
+            var foundLow = false
+            for (v in 0..255) {
+                cumulative += hist[v]
+                if (!foundLow && cumulative >= lowTarget) {
+                    low = v
+                    foundLow = true
+                }
+                if (cumulative >= highTarget) {
+                    high = v
+                    break
+                }
+            }
+
+            val lut = IntArray(256)
+            val span = high - low
+            if (span >= 16) {
+                val invSpan = 1f / span.toFloat()
+                for (v in 0..255) {
+                    val norm = ((v - low) * invSpan).coerceIn(0f, 1f)
+                    val boosted = ((norm - 0.45f) * OCR_CONTRAST_FACTOR + 0.45f).coerceIn(0f, 1f)
+                    val g = (boosted * 255f).roundToInt().coerceIn(0, 255)
+                    lut[v] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+                }
+            } else {
+                for (v in 0..255) {
+                    val g =
+                        (((v - 128f) * OCR_CONTRAST_FACTOR) + 128f)
+                            .roundToInt()
+                            .coerceIn(0, 255)
+                    lut[v] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+                }
+            }
+
+            for (i in 0 until count) {
+                pixels[i] = lut[pixels[i]]
+            }
+        }
+
+        /**
+         * Pure two-stage rule evaluator:
+         * - Stage 1 (Fast Templates): Evaluates EVERY enabled template rule top-to-bottom first,
+         *   returning immediately on a match WITHOUT invoking slow [loadFullTextRegions] (Tesseract)
+         *   unless a template rule explicitly requires a non-blank `triggerText`.
+         * - Stage 2 (Text / OCR): Evaluates EVERY enabled text rule top-to-bottom only if no
+         *   template rule matched. If no enabled text rules exist, [loadFullTextRegions] is NEVER
+         *   invoked.
          */
         suspend fun evaluateRulesInOrder(
             rules: List<ClickRule>,
@@ -472,43 +512,46 @@ class VisionEngine(
                 return visibleFullRegions
             }
 
+            // Pass 1: Template rules (fast RGB / local ±150px ROI) before any Tesseract OCR.
             for (rule in rules) {
-                if (!rule.isEnabled) continue
+                if (!rule.isEnabled || !rule.isTemplateRule) continue
                 if (rule.isOnCooldown(nowMs, ruleLastTriggeredAt[rule.id] ?: 0L)) continue
 
-                if (rule.isTemplateRule) {
-                    val triggerQuery = rule.triggerText.trim()
-                    val triggerSatisfied =
-                        if (triggerQuery.isEmpty()) {
-                            true
-                        } else {
-                            visibleFastRegions.any { matchesQuery(it.text, triggerQuery) } ||
-                                getVisibleFullRegions().any { matchesQuery(it.text, triggerQuery) }
-                        }
+                val triggerQuery = rule.triggerText.trim()
+                val triggerSatisfied =
+                    if (triggerQuery.isEmpty()) {
+                        true
+                    } else {
+                        visibleFastRegions.any { matchesQuery(it.text, triggerQuery) } ||
+                            getVisibleFullRegions().any { matchesQuery(it.text, triggerQuery) }
+                    }
 
-                    if (triggerSatisfied) {
-                        val templateMatch = findTemplateMatch(rule)
-                        if (templateMatch != null) {
-                            return VisionMatch(
-                                rule = rule,
-                                centerX = templateMatch.centerX,
-                                centerY = templateMatch.centerY,
-                                cooldownMs = rule.cooldownMs,
-                                matchedActionText = rule.name,
-                            )
-                        }
+                if (triggerSatisfied) {
+                    val templateMatch = findTemplateMatch(rule)
+                    if (templateMatch != null) {
+                        return VisionMatch(
+                            rule = rule,
+                            centerX = templateMatch.centerX,
+                            centerY = templateMatch.centerY,
+                            cooldownMs = rule.cooldownMs,
+                            matchedActionText = rule.name,
+                        )
                     }
                 }
+            }
 
-                if (rule.actionText.isNotBlank()) {
-                    val fastHit = matchSingleTextRule(visibleFastRegions, rule)
-                    if (fastHit != null) {
-                        return fastHit
-                    }
-                    val fullHit = matchSingleTextRule(getVisibleFullRegions(), rule)
-                    if (fullHit != null) {
-                        return fullHit
-                    }
+            // Pass 2: Text rules (Accessibility fast regions -> lazy offline Tesseract OCR).
+            for (rule in rules) {
+                if (!rule.isEnabled || rule.actionText.isBlank()) continue
+                if (rule.isOnCooldown(nowMs, ruleLastTriggeredAt[rule.id] ?: 0L)) continue
+
+                val fastHit = matchSingleTextRule(visibleFastRegions, rule)
+                if (fastHit != null) {
+                    return fastHit
+                }
+                val fullHit = matchSingleTextRule(getVisibleFullRegions(), rule)
+                if (fullHit != null) {
+                    return fullHit
                 }
             }
             return null

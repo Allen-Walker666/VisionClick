@@ -263,6 +263,11 @@ class RegionSelectorView(context: Context) : View(context) {
     }
 
     /**
+     * Returns a defensive copy of the green selection rectangle in this view's local coordinates.
+     */
+    fun getLocalSelectionRect(): RectF = RectF(selectionRect)
+
+    /**
      * Returns the selected frame converted into absolute screen pixel coordinates matching
      * the 1:1 native MediaProjection capture.
      */

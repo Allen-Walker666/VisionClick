@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.RectF
 import com.example.model.ClickRule
 import java.io.File
 import java.util.UUID
@@ -61,7 +62,9 @@ class RuleRepository private constructor(context: Context) {
         cooldownMs: Long = ClickRule.DEFAULT_COOLDOWN_MS,
         triggerText: String = "",
         isEnabled: Boolean = true,
+        originRect: RectF? = null,
     ): ClickRule {
+        val sanitizedOrigin = sanitizeOriginRect(originRect)
         val newRule =
             ClickRule(
                 id = UUID.randomUUID().toString(),
@@ -76,6 +79,7 @@ class RuleRepository private constructor(context: Context) {
                         ClickRule.MIN_MATCH_THRESHOLD,
                         ClickRule.MAX_MATCH_THRESHOLD,
                     ),
+                originRect = sanitizedOrigin,
             )
         synchronized(lock) {
             val updated = _rules.value + newRule
@@ -195,6 +199,12 @@ class RuleRepository private constructor(context: Context) {
                         put(FIELD_TEMPLATE_PATH, rule.templatePath)
                     }
                     put(FIELD_MATCH_THRESHOLD, rule.matchThreshold.toDouble())
+                    rule.originRect?.let { rect ->
+                        put(FIELD_ORIGIN_LEFT, rect.left.toDouble())
+                        put(FIELD_ORIGIN_TOP, rect.top.toDouble())
+                        put(FIELD_ORIGIN_RIGHT, rect.right.toDouble())
+                        put(FIELD_ORIGIN_BOTTOM, rect.bottom.toDouble())
+                    }
                 }
             jsonArray.put(obj)
         }
@@ -221,6 +231,24 @@ class RuleRepository private constructor(context: Context) {
                         obj.optDouble(FIELD_MATCH_THRESHOLD, ClickRule.DEFAULT_MATCH_THRESHOLD.toDouble())
                             .toFloat()
                             .coerceIn(ClickRule.MIN_MATCH_THRESHOLD, ClickRule.MAX_MATCH_THRESHOLD)
+                    val originRect =
+                        if (
+                            obj.has(FIELD_ORIGIN_LEFT) &&
+                                obj.has(FIELD_ORIGIN_TOP) &&
+                                obj.has(FIELD_ORIGIN_RIGHT) &&
+                                obj.has(FIELD_ORIGIN_BOTTOM)
+                        ) {
+                            sanitizeOriginRect(
+                                RectF(
+                                    obj.optDouble(FIELD_ORIGIN_LEFT, 0.0).toFloat(),
+                                    obj.optDouble(FIELD_ORIGIN_TOP, 0.0).toFloat(),
+                                    obj.optDouble(FIELD_ORIGIN_RIGHT, 0.0).toFloat(),
+                                    obj.optDouble(FIELD_ORIGIN_BOTTOM, 0.0).toFloat(),
+                                )
+                            )
+                        } else {
+                            null
+                        }
                     add(
                         ClickRule(
                             id = id,
@@ -231,6 +259,7 @@ class RuleRepository private constructor(context: Context) {
                             isEnabled = isEnabled,
                             templatePath = templatePath,
                             matchThreshold = matchThreshold,
+                            originRect = originRect,
                         )
                     )
                 }
@@ -238,6 +267,23 @@ class RuleRepository private constructor(context: Context) {
         } catch (_: JSONException) {
             defaultPresetRules()
         }
+    }
+
+    private fun sanitizeOriginRect(rect: RectF?): RectF? {
+        if (rect == null) return null
+        if (
+            !rect.left.isFinite() ||
+                !rect.top.isFinite() ||
+                !rect.right.isFinite() ||
+                !rect.bottom.isFinite()
+        ) {
+            return null
+        }
+        val left = rect.left.coerceIn(0f, 1f)
+        val top = rect.top.coerceIn(0f, 1f)
+        val right = rect.right.coerceIn(0f, 1f)
+        val bottom = rect.bottom.coerceIn(0f, 1f)
+        return if (right > left && bottom > top) RectF(left, top, right, bottom) else null
     }
 
     private fun defaultPresetRules(): List<ClickRule> =
@@ -273,6 +319,10 @@ class RuleRepository private constructor(context: Context) {
         private const val FIELD_IS_ENABLED = "isEnabled"
         private const val FIELD_TEMPLATE_PATH = "templatePath"
         private const val FIELD_MATCH_THRESHOLD = "matchThreshold"
+        private const val FIELD_ORIGIN_LEFT = "originLeft"
+        private const val FIELD_ORIGIN_TOP = "originTop"
+        private const val FIELD_ORIGIN_RIGHT = "originRight"
+        private const val FIELD_ORIGIN_BOTTOM = "originBottom"
 
         @Volatile private var instance: RuleRepository? = null
 

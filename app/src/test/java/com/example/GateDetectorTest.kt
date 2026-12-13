@@ -115,6 +115,59 @@ class GateDetectorTest {
     }
 
     @Test
+    fun `analyzeGates classifies pearlescent 5-star cyan white lavender gate as DIAMOND before PURPLE`() {
+        val width = 400
+        val height = 400
+        val config = GateConfig()
+        val bitmap = createFilledBitmap(width, height, Color.rgb(18, 22, 30))
+
+        // Left: Pearlescent 5-star Diamond ring (icy cyan + white rim + lavender glow — even with more lavender than cyan!)
+        val icyCyan = Color.HSVToColor(floatArrayOf(205f, 0.35f, 0.94f))
+        val whiteRim = Color.HSVToColor(floatArrayOf(210f, 0.08f, 0.98f))
+        val lavenderGlow = Color.HSVToColor(floatArrayOf(295f, 0.42f, 0.92f))
+        drawMultiBandOvalGateRing(
+            bitmap = bitmap,
+            relRect = config.leftGateRect,
+            outerColor = lavenderGlow,
+            middleColor = icyCyan,
+            innerColor = whiteRim,
+            ringThicknessFraction = 0.24f,
+        )
+
+        // Right: Solid Neon Orange ring -> Diamond (rank 4) must strictly beat Orange (rank 3)!
+        val orangeNeon = Color.HSVToColor(floatArrayOf(22f, 0.90f, 0.90f))
+        drawOvalGateRing(bitmap, config.rightGateRect, orangeNeon, ringThicknessFraction = 0.22f)
+
+        val result = GateDetector.analyzeGates(bitmap, config)
+        bitmap.recycle()
+
+        assertNotNull(result)
+        assertTrue(result!!.winnerIsLeft)
+        assertEquals(GateTier.DIAMOND, result.left.tier)
+        assertEquals(GateTier.ORANGE, result.right.tier)
+        assertEquals("Бриллиантовые > Оранжевые", result.comparisonSummary)
+    }
+
+    @Test
+    fun `analyzeGates rejects solid icy white menu panel via 4-corner guard`() {
+        val width = 400
+        val height = 400
+        val config = GateConfig()
+        val bitmap = createFilledBitmap(width, height, Color.rgb(18, 22, 30))
+
+        // Solid icy cyan / white menu filling all 4 corners -> must NOT false-trigger as Diamond
+        val icyCyan = Color.HSVToColor(floatArrayOf(205f, 0.30f, 0.95f))
+        val orangeNeon = Color.HSVToColor(floatArrayOf(22f, 0.90f, 0.90f))
+        fillRelativeRect(bitmap, config.leftGateRect, icyCyan)
+        drawOvalGateRing(bitmap, config.rightGateRect, orangeNeon, ringThicknessFraction = 0.20f)
+
+        val result = GateDetector.analyzeGates(bitmap, config)
+        bitmap.recycle()
+
+        assertNull(result)
+    }
+
+    @Test
     fun `analyzeGates uses top-third golden stars as tie-breaker when both gates share the same tier`() {
         val width = 400
         val height = 400
@@ -289,5 +342,51 @@ class GateDetectorTest {
         val bandTop = relRect.top + relRect.height() * 0.08f
         val bandBottom = relRect.top + relRect.height() * 0.26f
         fillRelativeRect(bitmap, RectF(centerL, bandTop, centerR, bandBottom), starColor)
+    }
+
+    private fun drawMultiBandOvalGateRing(
+        bitmap: Bitmap,
+        relRect: RectF,
+        outerColor: Int,
+        middleColor: Int,
+        innerColor: Int,
+        ringThicknessFraction: Float,
+    ) {
+        val left = (relRect.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val top = (relRect.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val right = (relRect.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
+        val bottom = (relRect.bottom * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
+        val rectW = right - left
+        val rectH = bottom - top
+        val pixels = IntArray(rectW * rectH)
+        bitmap.getPixels(pixels, 0, rectW, left, top, rectW, rectH)
+
+        val cx = rectW * 0.5f
+        val cy = rectH * 0.5f
+        val rxOuter = rectW * 0.42f
+        val ryOuter = rectH * 0.42f
+        val rxMid = rxOuter * (1f - ringThicknessFraction * 0.35f)
+        val ryMid = ryOuter * (1f - ringThicknessFraction * 0.35f)
+        val rxMidInner = rxOuter * (1f - ringThicknessFraction * 0.70f)
+        val ryMidInner = ryOuter * (1f - ringThicknessFraction * 0.70f)
+        val rxInner = (rxOuter * (1f - ringThicknessFraction)).coerceAtLeast(1f)
+        val ryInner = (ryOuter * (1f - ringThicknessFraction)).coerceAtLeast(1f)
+
+        for (y in 0 until rectH) {
+            for (x in 0 until rectW) {
+                val dx = x - cx
+                val dy = y - cy
+                val dOuter = (dx / rxOuter).pow(2) + (dy / ryOuter).pow(2)
+                val dMid = (dx / rxMid).pow(2) + (dy / ryMid).pow(2)
+                val dMidInner = (dx / rxMidInner).pow(2) + (dy / ryMidInner).pow(2)
+                val dInner = (dx / rxInner).pow(2) + (dy / ryInner).pow(2)
+                when {
+                    dOuter <= 1.0f && dMid > 1.0f -> pixels[y * rectW + x] = outerColor
+                    dMid <= 1.0f && dMidInner > 1.0f -> pixels[y * rectW + x] = middleColor
+                    dMidInner <= 1.0f && dInner >= 1.0f -> pixels[y * rectW + x] = innerColor
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, rectW, left, top, rectW, rectH)
     }
 }

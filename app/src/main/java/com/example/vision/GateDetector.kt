@@ -91,8 +91,10 @@ data class GateDetectionResult(
 )
 
 /**
- * Analyzes left and right gate regions using strict neon HSV color thresholds, 4-corner solid
- * background rejection, strict tier-rank comparison, and top-third golden star tie-breaking.
+ * Analyzes left and right gate regions using pearlescent 5-star Diamond detection (icy cyan +
+ * white rim + lavender glow checked before Purple), strict neon HSV thresholds, 4-corner solid
+ * background rejection, strict tier-rank priority (DIAMOND > ORANGE > GOLD > PURPLE), and
+ * top-third golden star tie-breaking.
  */
 object GateDetector {
 
@@ -101,6 +103,10 @@ object GateDetector {
     const val TOP_STAR_BAND_FRACTION = 1f / 3f
     private const val MAX_STAR_SCORE = 50f
     private const val SOLID_BACKGROUND_CORNER_LIMIT = 3
+
+    private const val DIAMOND_COMPONENT_MIN_RATIO = 0.012f
+    private const val DIAMOND_CYAN_WHITE_SUM_MIN_RATIO = 0.040f
+    private const val DIAMOND_MIN_CYAN_FOR_SUM_RULE = 0.005f
 
     /**
      * Classifies a single ARGB pixel into its [GateTier] using high-saturation & high-brightness
@@ -115,6 +121,15 @@ object GateDetector {
             else -> GateTier.NONE
         }
     }
+
+    fun isIcyCyanHsv(hue: Float, saturation: Float, value: Float): Boolean =
+        hue in 180f..235f && saturation in 0.18f..0.80f && value >= 0.80f
+
+    fun isWhiteRimHsv(saturation: Float, value: Float): Boolean =
+        saturation <= 0.22f && value >= 0.92f
+
+    fun isLavenderGlowHsv(hue: Float, saturation: Float, value: Float): Boolean =
+        hue in 270f..330f && saturation in 0.22f..0.75f && value >= 0.82f
 
     /**
      * Returns true if the HSV sample matches a bright golden star pixel in the top third of a gate.
@@ -179,8 +194,9 @@ object GateDetector {
     }
 
     /**
-     * Analyzes a single normalized [zoneRect] on [bitmap] with a 4-pixel sampling stride,
-     * 3.5% neon-ring area threshold, and 4-corner solid-menu-background rejection.
+     * Analyzes a single normalized [zoneRect] on [bitmap] with a 4-pixel sampling stride.
+     * Checks pearlescent [GateTier.DIAMOND] (icy cyan + white rim + lavender glow) BEFORE
+     * [GateTier.PURPLE] so 5-star pearlescent gates are never misclassified as purple.
      */
     fun analyzeZone(
         bitmap: Bitmap,
@@ -207,6 +223,11 @@ object GateDetector {
         var goldCount = 0
         var orangeCount = 0
         var diamondCount = 0
+
+        var icyCyanCount = 0
+        var whiteRimCount = 0
+        var lavenderGlowCount = 0
+
         var totalSamples = 0
 
         val starBandHeight = (zoneH * TOP_STAR_BAND_FRACTION).toInt().coerceAtLeast(1)
@@ -224,6 +245,10 @@ object GateDetector {
                 val hue = hsvBuffer[0]
                 val sat = hsvBuffer[1]
                 val value = hsvBuffer[2]
+
+                if (isIcyCyanHsv(hue, sat, value)) icyCyanCount++
+                if (isWhiteRimHsv(sat, value)) whiteRimCount++
+                if (isLavenderGlowHsv(hue, sat, value)) lavenderGlowCount++
 
                 when (classifyTierFromHsv(hue, sat, value)) {
                     GateTier.PURPLE -> purpleCount++
@@ -248,38 +273,59 @@ object GateDetector {
 
         if (totalSamples == 0) return null
 
-        // Pick dominant tier (tie-breaks favor higher priority tier).
-        var bestTier = GateTier.NONE
-        var bestCount = 0
+        val totalF = totalSamples.toFloat()
+        val icyCyanRatio = icyCyanCount / totalF
+        val whiteRimRatio = whiteRimCount / totalF
+        val lavenderGlowRatio = lavenderGlowCount / totalF
 
-        fun consider(tier: GateTier, count: Int) {
-            if (count > bestCount || (count == bestCount && count > 0 && tier.rank > bestTier.rank)) {
-                bestCount = count
-                bestTier = tier
+        val isPearlescentDiamond =
+            (icyCyanRatio >= DIAMOND_COMPONENT_MIN_RATIO &&
+                (whiteRimRatio >= DIAMOND_COMPONENT_MIN_RATIO ||
+                    lavenderGlowRatio >= DIAMOND_COMPONENT_MIN_RATIO)) ||
+                (icyCyanRatio >= DIAMOND_MIN_CYAN_FOR_SUM_RULE &&
+                    (icyCyanRatio + whiteRimRatio) >= DIAMOND_CYAN_WHITE_SUM_MIN_RATIO)
+
+        var resolvedTier = GateTier.NONE
+        var dominantRatio = 0f
+
+        // Check pearlescent DIAMOND first (strictly before PURPLE) so 5-star cyan/white/lavender
+        // rings are never downgraded to Purple.
+        if (isPearlescentDiamond) {
+            val solidDiamondCorners = hasSolidDiamondCorners(pixels, zoneW, zoneH, hsvBuffer)
+            if (!solidDiamondCorners) {
+                resolvedTier = GateTier.DIAMOND
+                dominantRatio = (icyCyanRatio + whiteRimRatio + lavenderGlowRatio).coerceAtMost(1f)
             }
         }
 
-        consider(GateTier.PURPLE, purpleCount)
-        consider(GateTier.GOLD, goldCount)
-        consider(GateTier.ORANGE, orangeCount)
-        consider(GateTier.DIAMOND, diamondCount)
+        if (resolvedTier == GateTier.NONE) {
+            // Standard neon ring evaluation for DIAMOND, ORANGE, GOLD, PURPLE.
+            var bestTier = GateTier.NONE
+            var bestCount = 0
 
-        val dominantRatio = bestCount.toFloat() / totalSamples.toFloat()
-        val passesAreaThreshold = dominantRatio >= MIN_DOMINANT_AREA_RATIO
-
-        // Solid background guard: a real gate is an oval inside the frame, so the 4 corners of the
-        // rectangular box must NOT be flooded with the same tier color as the ring.
-        val isSolidBackgroundFill =
-            passesAreaThreshold &&
-                bestTier != GateTier.NONE &&
-                hasSolidColorCorners(pixels, zoneW, zoneH, bestTier, hsvBuffer)
-
-        val resolvedTier =
-            if (passesAreaThreshold && !isSolidBackgroundFill) {
-                bestTier
-            } else {
-                GateTier.NONE
+            fun consider(tier: GateTier, count: Int) {
+                if (count > bestCount || (count == bestCount && count > 0 && tier.rank > bestTier.rank)) {
+                    bestCount = count
+                    bestTier = tier
+                }
             }
+
+            consider(GateTier.PURPLE, purpleCount)
+            consider(GateTier.GOLD, goldCount)
+            consider(GateTier.ORANGE, orangeCount)
+            consider(GateTier.DIAMOND, diamondCount)
+
+            dominantRatio = bestCount / totalF
+            val passesAreaThreshold = dominantRatio >= MIN_DOMINANT_AREA_RATIO
+            val isSolidBackgroundFill =
+                passesAreaThreshold &&
+                    bestTier != GateTier.NONE &&
+                    hasSolidColorCorners(pixels, zoneW, zoneH, bestTier, hsvBuffer)
+
+            if (passesAreaThreshold && !isSolidBackgroundFill) {
+                resolvedTier = bestTier
+            }
+        }
 
         val starRatio =
             if (topBandSamples > 0) {
@@ -305,6 +351,19 @@ object GateDetector {
         )
     }
 
+    private fun extractCornerPixels(pixels: IntArray, zoneW: Int, zoneH: Int): IntArray {
+        val insetX = (zoneW * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneW - 1) / 2)
+        val insetY = (zoneH * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneH - 1) / 2)
+        val rightX = (zoneW - 1 - insetX).coerceAtLeast(0)
+        val bottomY = (zoneH - 1 - insetY).coerceAtLeast(0)
+        return intArrayOf(
+            pixels[insetY * zoneW + insetX],
+            pixels[insetY * zoneW + rightX],
+            pixels[bottomY * zoneW + insetX],
+            pixels[bottomY * zoneW + rightX],
+        )
+    }
+
     private fun hasSolidColorCorners(
         pixels: IntArray,
         zoneW: Int,
@@ -312,23 +371,36 @@ object GateDetector {
         candidateTier: GateTier,
         hsvBuffer: FloatArray,
     ): Boolean {
-        val insetX = (zoneW * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneW - 1) / 2)
-        val insetY = (zoneH * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneH - 1) / 2)
-        val rightX = (zoneW - 1 - insetX).coerceAtLeast(0)
-        val bottomY = (zoneH - 1 - insetY).coerceAtLeast(0)
-
-        val cornerPixels =
-            intArrayOf(
-                pixels[insetY * zoneW + insetX],
-                pixels[insetY * zoneW + rightX],
-                pixels[bottomY * zoneW + insetX],
-                pixels[bottomY * zoneW + rightX],
-            )
-
+        val cornerPixels = extractCornerPixels(pixels, zoneW, zoneH)
         var matchingCorners = 0
         for (pixel in cornerPixels) {
             Color.colorToHSV(pixel, hsvBuffer)
             if (classifyTierFromHsv(hsvBuffer[0], hsvBuffer[1], hsvBuffer[2]) == candidateTier) {
+                matchingCorners++
+            }
+        }
+        return matchingCorners >= SOLID_BACKGROUND_CORNER_LIMIT
+    }
+
+    private fun hasSolidDiamondCorners(
+        pixels: IntArray,
+        zoneW: Int,
+        zoneH: Int,
+        hsvBuffer: FloatArray,
+    ): Boolean {
+        val cornerPixels = extractCornerPixels(pixels, zoneW, zoneH)
+        var matchingCorners = 0
+        for (pixel in cornerPixels) {
+            Color.colorToHSV(pixel, hsvBuffer)
+            val hue = hsvBuffer[0]
+            val sat = hsvBuffer[1]
+            val value = hsvBuffer[2]
+            if (
+                isIcyCyanHsv(hue, sat, value) ||
+                    isWhiteRimHsv(sat, value) ||
+                    isLavenderGlowHsv(hue, sat, value) ||
+                    classifyTierFromHsv(hue, sat, value) == GateTier.DIAMOND
+            ) {
                 matchingCorners++
             }
         }

@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -385,9 +386,17 @@ class ScreenMonitorService : Service() {
                         ) {
                             publishState(MonitorState.IDLE, activeRulesCount = 0)
                         }
-                        delay(SCAN_INTERVAL_MS)
+                        delay(OCR_SCAN_INTERVAL_MS)
                         continue
                     }
+
+                    val hasTextRules =
+                        enabledRules.any { rule ->
+                            (!rule.isTemplateRule && rule.actionText.isNotBlank()) ||
+                                (rule.isTemplateRule && rule.triggerText.isNotBlank())
+                        }
+                    val cycleDelayMs =
+                        if (hasTextRules) OCR_SCAN_INTERVAL_MS else FAST_SCAN_INTERVAL_MS
 
                     if (
                         _monitorState.value != MonitorState.SCANNING ||
@@ -414,7 +423,7 @@ class ScreenMonitorService : Service() {
                         }
                     if (frameBitmap == null) {
                         stabilityTracker.reset()
-                        delay(SCAN_INTERVAL_MS)
+                        delay(FAST_SCAN_INTERVAL_MS)
                         continue
                     }
 
@@ -422,6 +431,8 @@ class ScreenMonitorService : Service() {
                     var gateMatch: GateDetectionResult? = null
                     val ruleMatch =
                         try {
+                            // Stage 1: Gate detection FIRST (~5 ms). When gates are detected,
+                            // skip template matching and slow Tesseract OCR completely.
                             if (
                                 gateConfig.isEnabled &&
                                     (nowMs - lastGateTriggeredAt) >= gateConfig.cooldownMs
@@ -432,6 +443,8 @@ class ScreenMonitorService : Service() {
                             if (gateMatch != null || enabledRules.isEmpty()) {
                                 null
                             } else {
+                                // Stage 2 & 3: Template rules first (local ±150px ROI), then
+                                // Tesseract OCR ONLY when enabled text rules exist.
                                 val ignoredBitmapBounds =
                                     overlayScreenBounds?.let { rect ->
                                         VisionEngine.mapScreenRectToBitmapBounds(
@@ -447,9 +460,13 @@ class ScreenMonitorService : Service() {
                                     }
 
                                 val extraAccessibilityRegions =
-                                    SmartClickAccessibilityService.instance
-                                        ?.extractWindowTextRegions()
-                                        .orEmpty()
+                                    if (hasTextRules) {
+                                        SmartClickAccessibilityService.instance
+                                            ?.extractWindowTextRegions()
+                                            .orEmpty()
+                                    } else {
+                                        emptyList()
+                                    }
 
                                 visionEngine?.analyze(
                                     bitmap = frameBitmap,
@@ -497,7 +514,8 @@ class ScreenMonitorService : Service() {
                                 centerY = realY,
                             )
                         if (!stabilityTracker.submitAndConfirm(gateCandidate)) {
-                            delay(SCAN_INTERVAL_MS)
+                            // Fast 150ms follow-up frame confirmation before clicking gates.
+                            delay(GATE_CONFIRM_INTERVAL_MS)
                             continue
                         }
 
@@ -510,7 +528,7 @@ class ScreenMonitorService : Service() {
                                 lastMatchedAction = gateMatch.comparisonLog,
                                 errorMessage = getString(R.string.overlay_toast_accessibility_missing),
                             )
-                            delay(SCAN_INTERVAL_MS)
+                            delay(FAST_SCAN_INTERVAL_MS)
                             continue
                         }
 
@@ -551,7 +569,7 @@ class ScreenMonitorService : Service() {
                                 lastMatchedAction = gateMatch.comparisonLog,
                                 errorMessage = getString(R.string.monitor_error_gesture_failed),
                             )
-                            delay(SCAN_INTERVAL_MS)
+                            delay(FAST_SCAN_INTERVAL_MS)
                             continue
                         }
 
@@ -565,7 +583,7 @@ class ScreenMonitorService : Service() {
                             lastClickY = realY.toInt(),
                             cooldownMs = gateConfig.cooldownMs,
                         )
-                        delay(SCAN_INTERVAL_MS)
+                        delay(FAST_SCAN_INTERVAL_MS)
                         continue
                     }
 
@@ -587,7 +605,7 @@ class ScreenMonitorService : Service() {
                                 centerY = realY,
                             )
                         if (!stabilityTracker.submitAndConfirm(ruleCandidate)) {
-                            delay(SCAN_INTERVAL_MS)
+                            delay(FAST_SCAN_INTERVAL_MS)
                             continue
                         }
 
@@ -602,7 +620,7 @@ class ScreenMonitorService : Service() {
                                 lastMatchedAction = matchedActionLabel,
                                 errorMessage = getString(R.string.overlay_toast_accessibility_missing),
                             )
-                            delay(SCAN_INTERVAL_MS)
+                            delay(cycleDelayMs)
                             continue
                         }
 
@@ -644,7 +662,7 @@ class ScreenMonitorService : Service() {
                                 lastMatchedAction = matchedActionLabel,
                                 errorMessage = getString(R.string.monitor_error_gesture_failed),
                             )
-                            delay(SCAN_INTERVAL_MS)
+                            delay(cycleDelayMs)
                             continue
                         }
 
@@ -660,10 +678,10 @@ class ScreenMonitorService : Service() {
                             lastClickY = realY.toInt(),
                             cooldownMs = ruleMatch.cooldownMs,
                         )
-                        delay(SCAN_INTERVAL_MS)
+                        delay(cycleDelayMs)
                     } else {
                         stabilityTracker.submitAndConfirm(null)
-                        delay(SCAN_INTERVAL_MS)
+                        delay(cycleDelayMs)
                     }
                 }
             }
@@ -824,10 +842,13 @@ class ScreenMonitorService : Service() {
 
                     val frameBitmap = captured.first
 
-                    val savedInfo: Triple<File, Int, Int>? =
+                    val savedInfo: Pair<Triple<File, Int, Int>, RectF>? =
                         try {
-                            val scaleX = frameBitmap.width.toFloat() / realScreenWidth.coerceAtLeast(1).toFloat()
-                            val scaleY = frameBitmap.height.toFloat() / realScreenHeight.coerceAtLeast(1).toFloat()
+                            val (screenW, screenH, _) = resolveRealDisplayMetrics()
+                            realScreenWidth = screenW
+                            realScreenHeight = screenH
+                            val scaleX = frameBitmap.width.toFloat() / screenW.coerceAtLeast(1).toFloat()
+                            val scaleY = frameBitmap.height.toFloat() / screenH.coerceAtLeast(1).toFloat()
                             val left = (screenRect.left * scaleX).toInt().coerceIn(0, frameBitmap.width - 1)
                             val top = (screenRect.top * scaleY).toInt().coerceIn(0, frameBitmap.height - 1)
                             val right = (screenRect.right * scaleX).toInt().coerceIn(left + 1, frameBitmap.width)
@@ -847,7 +868,14 @@ class ScreenMonitorService : Service() {
                                         cropped.compress(Bitmap.CompressFormat.PNG, 100, fos)
                                         fos.flush()
                                     }
-                                    Triple(pngFile, cropW, cropH)
+                                    val originRect =
+                                        RectF(
+                                            left.toFloat() / frameBitmap.width.toFloat(),
+                                            top.toFloat() / frameBitmap.height.toFloat(),
+                                            right.toFloat() / frameBitmap.width.toFloat(),
+                                            bottom.toFloat() / frameBitmap.height.toFloat(),
+                                        )
+                                    Triple(pngFile, cropW, cropH) to originRect
                                 } finally {
                                     if (!cropped.isRecycled) {
                                         cropped.recycle()
@@ -874,7 +902,8 @@ class ScreenMonitorService : Service() {
                         return@launch
                     }
 
-                    val (pngFile, cropW, cropH) = savedInfo
+                    val (fileAndSize, originRect) = savedInfo
+                    val (pngFile, cropW, cropH) = fileAndSize
                     val nextTemplateNumber =
                         ruleRepository.getRules().count { it.isTemplateRule } + 1
                     val ruleName = getString(R.string.rule_template_default_name, nextTemplateNumber)
@@ -884,6 +913,7 @@ class ScreenMonitorService : Service() {
                         templatePath = pngFile.absolutePath,
                         matchThreshold = ClickRule.DEFAULT_MATCH_THRESHOLD,
                         cooldownMs = ClickRule.DEFAULT_COOLDOWN_MS,
+                        originRect = originRect,
                     )
 
                     if (!_isPaused.value) {
@@ -1162,7 +1192,9 @@ class ScreenMonitorService : Service() {
         private const val VIRTUAL_DISPLAY_NAME = "VisionClickCapture"
         private const val CAPTURE_SCALE_FACTOR = 1
         private const val IMAGE_READER_MAX_IMAGES = 2
-        private const val SCAN_INTERVAL_MS = 800L
+        private const val GATE_CONFIRM_INTERVAL_MS = 150L
+        private const val FAST_SCAN_INTERVAL_MS = 220L
+        private const val OCR_SCAN_INTERVAL_MS = 600L
         private const val PAUSED_POLL_INTERVAL_MS = 350L
         private const val OVERLAY_CAPTURE_HIDE_DELAY_MS = 120L
         private const val CROSSHAIR_RETRY_DELAY_MS = 120L

@@ -47,25 +47,32 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `rule repository persists template rules with threshold and deletes cleanly`() {
+    fun `rule repository persists template rules with threshold and originRect and deletes cleanly`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = RuleRepository.getInstance(context)
         repo.resetToDefaultPresets()
 
         val templatesDir = java.io.File(context.filesDir, "templates").apply { mkdirs() }
         val dummyTemplate = java.io.File(templatesDir, "tpl_test.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val expectedOrigin = android.graphics.RectF(0.25f, 0.70f, 0.65f, 0.82f)
 
         val templateRule =
             repo.addTemplateRule(
                 name = "Кнопка Повтор",
                 templatePath = dummyTemplate.absolutePath,
                 cooldownMs = 2500L,
+                originRect = expectedOrigin,
             )
 
         val stored = repo.getRules().first { it.id == templateRule.id }
         assertTrue(stored.isTemplateRule)
         assertEquals(dummyTemplate.absolutePath, stored.templatePath)
-        assertEquals(0.82f, stored.matchThreshold, 0.001f)
+        assertEquals(0.74f, stored.matchThreshold, 0.001f)
+        assertTrue(stored.originRect != null)
+        assertEquals(0.25f, stored.originRect!!.left, 0.001f)
+        assertEquals(0.70f, stored.originRect!!.top, 0.001f)
+        assertEquals(0.65f, stored.originRect!!.right, 0.001f)
+        assertEquals(0.82f, stored.originRect!!.bottom, 0.001f)
 
         repo.updateRuleThreshold(templateRule.id, 0.99f)
         assertEquals(0.95f, repo.getRules().first { it.id == templateRule.id }.matchThreshold, 0.001f)

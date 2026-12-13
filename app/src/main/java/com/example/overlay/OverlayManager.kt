@@ -28,6 +28,7 @@ import com.example.service.MonitorStatusInfo
 import com.example.vision.DetectedScreenText
 import com.example.vision.GateConfig
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -673,8 +674,17 @@ class OverlayManager(
                 textColor = Color.parseColor("#032111"),
                 horizontalPaddingDp = 16,
             ) {
-                val rect = selectorView.getSelectedScreenRect()
-                // Hide both the floating bar and the selection overlay BEFORE the 100ms capture delay.
+                val location = IntArray(2)
+                root.getLocationOnScreen(location)
+                val localRect = selectorView.getLocalSelectionRect()
+                val rect =
+                    Rect(
+                        (localRect.left + location[0]).roundToInt().coerceAtLeast(0),
+                        (localRect.top + location[1]).roundToInt().coerceAtLeast(0),
+                        (localRect.right + location[0]).roundToInt().coerceAtLeast(1),
+                        (localRect.bottom + location[1]).roundToInt().coerceAtLeast(1),
+                    )
+                // Hide both the floating bar and the selection overlay BEFORE the 120ms capture delay.
                 setTemporarilyHidden(true)
                 onRegionSelected(rect)
             }.apply {
@@ -705,7 +715,12 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
-            )
+            ).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
 
         try {
             windowManager.addView(root, params)
@@ -855,7 +870,12 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
-            )
+            ).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
 
         try {
             windowManager.addView(root, params)

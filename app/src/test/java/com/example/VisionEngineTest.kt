@@ -368,7 +368,7 @@ class VisionEngineTest {
             assertEquals("text_hit", match!!.rule.id)
             assertEquals(220f, match.centerX, 0.01f)
             assertEquals(730f, match.centerY, 0.01f)
-            assertEquals(0.82f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
+            assertEquals(0.74f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
             assertEquals(30f, VisionEngine.MIN_OCR_CONFIDENCE, 0.01f)
         }
 
@@ -416,7 +416,7 @@ class VisionEngineTest {
         }
 
     @Test
-    fun `templateMatcher enforces strict 22 RGB channel tolerance and 0_82 default threshold`() {
+    fun `templateMatcher enforces 30 RGB channel tolerance and 0_74 default threshold`() {
         val screenW = 100
         val screenH = 100
         val screenPixels = IntArray(screenW * screenH) { 0xFF000000.toInt() }
@@ -425,16 +425,16 @@ class VisionEngineTest {
         val tplH = 24
         // Template is RGB(100, 140, 200)
         val templatePixels = IntArray(tplW * tplH) { 0xFF648CC8.toInt() }
-        // Slight shift within +/-22 per channel: RGB(118, 158, 218) -> diff (18, 18, 18) <= 22
-        val subtleShiftColor = 0xFF769EDA.toInt()
+        // Shift within +/-30 per channel: RGB(128, 168, 228) -> diff (28, 28, 28) <= 30
+        val subtleShiftColor = 0xFF80A8E4.toInt()
         for (y in 40 until 40 + tplH) {
             for (x in 32 until 32 + tplW) {
                 screenPixels[y * screenW + x] = subtleShiftColor
             }
         }
 
-        assertEquals(22, com.example.vision.TemplateMatcher.RGB_CHANNEL_TOLERANCE)
-        assertEquals(0.82f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
+        assertEquals(30, com.example.vision.TemplateMatcher.RGB_CHANNEL_TOLERANCE)
+        assertEquals(0.74f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
 
         val match =
             com.example.vision.TemplateMatcher.matchInPixelBuffer(
@@ -453,8 +453,8 @@ class VisionEngineTest {
         assertEquals(40 + tplH * 0.5f, match.centerY, 0.01f)
         assertEquals(1.0f, match.similarity, 0.01f)
 
-        // Larger shift outside +/-22 per channel: RGB(135, 175, 230) -> diff (35, 35, 30) > 22 -> MUST NOT match
-        val shiftedOutsideTolerance = 0xFF87AFE6.toInt()
+        // Larger shift outside +/-30 per channel: RGB(136, 176, 236) -> diff (36, 36, 36) > 30 -> MUST NOT match
+        val shiftedOutsideTolerance = 0xFF88B0EC.toInt()
         for (y in 40 until 40 + tplH) {
             for (x in 32 until 32 + tplW) {
                 screenPixels[y * screenW + x] = shiftedOutsideTolerance
@@ -472,6 +472,146 @@ class VisionEngineTest {
                 threshold = ClickRule.DEFAULT_MATCH_THRESHOLD,
             )
         assertNull(rejected)
+    }
+
+    @Test
+    fun `evaluateRulesInOrder prioritizes template rules before text rules and skips OCR when no text rules exist`() =
+        kotlinx.coroutines.test.runTest {
+            var ocrCalls = 0
+            val rules =
+                listOf(
+                    ClickRule(
+                        id = "text_first_in_list",
+                        name = "Повтор",
+                        actionText = "Повтор",
+                        isEnabled = true,
+                    ),
+                    ClickRule(
+                        id = "tpl_second_in_list",
+                        name = "Шаблон #1",
+                        templatePath = "/tmp/btn.png",
+                        isEnabled = true,
+                    ),
+                )
+
+            val match =
+                VisionEngine.evaluateRulesInOrder(
+                    rules = rules,
+                    fastTextRegions = emptyList(),
+                    loadFullTextRegions = {
+                        ocrCalls++
+                        listOf(RecognizedTextRegion("Повтор", 100, 700, 300, 760, isLine = true))
+                    },
+                    findTemplateMatch = {
+                        com.example.vision.TemplateMatchResult(200f, 500f, 0.90f)
+                    },
+                )
+
+            assertNotNull(match)
+            assertEquals("tpl_second_in_list", match!!.rule.id)
+            assertEquals(0, ocrCalls)
+
+            // Template-only list that misses must also NEVER call OCR
+            val templateOnlyRules =
+                listOf(
+                    ClickRule(
+                        id = "tpl_only",
+                        name = "Шаблон",
+                        templatePath = "/tmp/btn.png",
+                        isEnabled = true,
+                    )
+                )
+            val miss =
+                VisionEngine.evaluateRulesInOrder(
+                    rules = templateOnlyRules,
+                    fastTextRegions = emptyList(),
+                    loadFullTextRegions = {
+                        ocrCalls++
+                        emptyList()
+                    },
+                    findTemplateMatch = { null },
+                )
+            assertNull(miss)
+            assertEquals(0, ocrCalls)
+        }
+
+    @Test
+    fun `templateMatcher local ROI finds button within plus minus 150px and ignores distant decoy`() {
+        val screenW = 600
+        val screenH = 600
+        val screenPixels = IntArray(screenW * screenH) { 0xFF101820.toInt() }
+        val tplW = 24
+        val tplH = 24
+        val templatePixels = IntArray(tplW * tplH) { 0xFFE53935.toInt() }
+
+        // Place identical decoy at (520, 520) — well outside ±150px around origin (100..124, 100..124)
+        for (y in 520 until 520 + tplH) {
+            for (x in 520 until 520 + tplW) {
+                screenPixels[y * screenW + x] = 0xFFE53935.toInt()
+            }
+        }
+
+        val localBounds =
+            PixelBounds(
+                left = (100 - com.example.vision.TemplateMatcher.LOCAL_SEARCH_MARGIN_PX).coerceAtLeast(0),
+                top = (100 - com.example.vision.TemplateMatcher.LOCAL_SEARCH_MARGIN_PX).coerceAtLeast(0),
+                right = (124 + com.example.vision.TemplateMatcher.LOCAL_SEARCH_MARGIN_PX).coerceAtMost(screenW),
+                bottom = (124 + com.example.vision.TemplateMatcher.LOCAL_SEARCH_MARGIN_PX).coerceAtMost(screenH),
+            )
+
+        // Decoy outside local ROI must be ignored!
+        val ignoredDecoy =
+            com.example.vision.TemplateMatcher.matchInPixelBuffer(
+                screenPixels = screenPixels,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                templatePixels = templatePixels,
+                templateWidth = tplW,
+                templateHeight = tplH,
+                stepPx = 4,
+                threshold = 0.74f,
+                searchBounds = localBounds,
+            )
+        assertNull(ignoredDecoy)
+
+        // Place real button 60px shifted from origin (still inside ±150px ROI) -> must match!
+        val realX = 160
+        val realY = 140
+        for (y in realY until realY + tplH) {
+            for (x in realX until realX + tplW) {
+                screenPixels[y * screenW + x] = 0xFFE53935.toInt()
+            }
+        }
+        val localHit =
+            com.example.vision.TemplateMatcher.matchInPixelBuffer(
+                screenPixels = screenPixels,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                templatePixels = templatePixels,
+                templateWidth = tplW,
+                templateHeight = tplH,
+                stepPx = 4,
+                threshold = 0.74f,
+                searchBounds = localBounds,
+            )
+        assertNotNull(localHit)
+        assertEquals(realX + tplW * 0.5f, localHit!!.centerX, 0.01f)
+        assertEquals(realY + tplH * 0.5f, localHit.centerY, 0.01f)
+    }
+
+    @Test
+    fun `stretchContrastLuminance darkens background and brightens outlined letters`() {
+        // 80 dark-gray background pixels (RGB 65,65,65) + 20 light-gray letter pixels (RGB 190,190,190)
+        val pixels =
+            IntArray(100) { idx ->
+                if (idx < 80) 0xFF414141.toInt() else 0xFFBEBEBE.toInt()
+            }
+        VisionEngine.stretchContrastLuminance(pixels)
+
+        val bgLum = pixels[0] and 0xFF
+        val letterLum = pixels[90] and 0xFF
+        org.junit.Assert.assertTrue("Background should be darkened (was $bgLum)", bgLum < 30)
+        org.junit.Assert.assertTrue("Bright letter should be boosted (was $letterLum)", letterLum > 235)
     }
 
     @Test

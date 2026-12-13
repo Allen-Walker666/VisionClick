@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.smartclicker.k7m2vx"
     minSdk = 26
     targetSdk = 35
-    versionCode = 9
-    versionName = "1.7.0"
+    versionCode = 11
+    versionName = "1.8.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
