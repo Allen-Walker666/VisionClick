@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -25,6 +26,7 @@ import com.example.R
 import com.example.service.MonitorState
 import com.example.service.MonitorStatusInfo
 import com.example.vision.DetectedScreenText
+import com.example.vision.GateConfig
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,8 @@ class OverlayManager(
     private val onRequestCrosshairScan: () -> Unit,
     private val onWordSelected: (DetectedScreenText) -> Unit,
     private val onRegionSelected: (Rect) -> Unit,
+    private val getGateConfig: () -> GateConfig,
+    private val onGateZonesSaved: (leftRect: RectF, rightRect: RectF) -> Unit,
     private val onCloseService: () -> Unit,
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -70,6 +74,7 @@ class OverlayManager(
 
     private var pickerView: View? = null
     private var regionSelectorView: View? = null
+    private var gateCalibrationView: View? = null
     private var isCrosshairScanning: Boolean = false
 
     val isShowing: Boolean
@@ -79,7 +84,7 @@ class OverlayManager(
         get() = pickerView != null
 
     val isInteractiveOverlayOpen: Boolean
-        get() = pickerView != null || regionSelectorView != null
+        get() = pickerView != null || regionSelectorView != null || gateCalibrationView != null
 
     /**
      * Attaches the compact draggable floating control bar if overlay permission is granted.
@@ -126,8 +131,8 @@ class OverlayManager(
                 maxLines = 1
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(126)
-                setPadding(0, 0, dp(4), 0)
+                maxWidth = dp(112)
+                setPadding(0, 0, dp(3), 0)
             }
         statusTextView = statusLabel
 
@@ -136,7 +141,7 @@ class OverlayManager(
                 label = context.getString(R.string.overlay_btn_pause),
                 bgColor = Color.parseColor("#1D2C40"),
                 textColor = Color.parseColor("#00E676"),
-                horizontalPaddingDp = 7,
+                horizontalPaddingDp = 6,
             ) {
                 onTogglePause()
             }
@@ -147,7 +152,7 @@ class OverlayManager(
                 label = context.getString(R.string.overlay_btn_crosshair),
                 bgColor = Color.parseColor("#113742"),
                 textColor = Color.parseColor("#18FFFF"),
-                horizontalPaddingDp = 7,
+                horizontalPaddingDp = 6,
             ) {
                 if (!isCrosshairScanning) {
                     setCrosshairScanning(true)
@@ -157,12 +162,22 @@ class OverlayManager(
             }
         crosshairButton = aimBtn
 
+        val gatesBtn =
+            createActionChip(
+                label = context.getString(R.string.overlay_btn_gates),
+                bgColor = Color.parseColor("#3B280D"),
+                textColor = Color.parseColor("#FFB74D"),
+                horizontalPaddingDp = 6,
+            ) {
+                showGateCalibrationOverlay()
+            }
+
         val collapseBtn =
             createActionChip(
                 label = context.getString(R.string.overlay_btn_collapse_symbol),
                 bgColor = Color.parseColor("#1C2A3B"),
                 textColor = Color.parseColor("#B5CBE6"),
-                horizontalPaddingDp = 8,
+                horizontalPaddingDp = 7,
             ) {
                 setCollapsed(true)
             }.apply {
@@ -174,10 +189,11 @@ class OverlayManager(
                 label = context.getString(R.string.overlay_btn_close_symbol),
                 bgColor = Color.parseColor("#421722"),
                 textColor = Color.parseColor("#FF7A8A"),
-                horizontalPaddingDp = 8,
+                horizontalPaddingDp = 7,
             ) {
                 dismissCrosshairPicker()
                 dismissRegionSelectorOverlay(restorePanel = false)
+                dismissGateCalibrationOverlay(restorePanel = false)
                 onCloseService()
             }.apply {
                 contentDescription = context.getString(R.string.overlay_btn_close)
@@ -187,6 +203,7 @@ class OverlayManager(
         expandedBar.addView(statusLabel)
         expandedBar.addView(pauseBtn)
         expandedBar.addView(aimBtn)
+        expandedBar.addView(gatesBtn)
         expandedBar.addView(collapseBtn)
         expandedBar.addView(closeBtn)
 
@@ -313,6 +330,7 @@ class OverlayManager(
         if (hidden) {
             pickerView?.visibility = View.INVISIBLE
             regionSelectorView?.visibility = View.INVISIBLE
+            gateCalibrationView?.visibility = View.INVISIBLE
         }
     }
 
@@ -708,11 +726,162 @@ class OverlayManager(
         }
     }
 
+    /**
+     * Displays two simultaneous translucent draggable & resizable frames ("Левые врата" and
+     * "Правые врата") with a "Сохранить зоны" action bar so the user can align dual-gate
+     * color & star detection directly over the live game.
+     */
+    fun showGateCalibrationOverlay() {
+        dismissCrosshairPicker()
+        dismissRegionSelectorOverlay(restorePanel = false)
+        dismissGateCalibrationOverlay(restorePanel = false)
+        if (!Settings.canDrawOverlays(context)) return
+
+        setTemporarilyHidden(true)
+
+        val currentConfig = getGateConfig().sanitized()
+        val calibrationView =
+            GateCalibrationView(
+                context = context,
+                initialLeftNormalized = currentConfig.leftGateRect,
+                initialRightNormalized = currentConfig.rightGateRect,
+            )
+        val root =
+            FrameLayout(context).apply {
+                addView(
+                    calibrationView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+
+        val hintBanner =
+            TextView(context).apply {
+                text = context.getString(R.string.gate_calibration_hint)
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(16).toFloat()
+                        setColor(Color.parseColor("#E60D1520"))
+                        setStroke(dp(1), Color.parseColor("#66FFB74D"))
+                    }
+            }
+        root.addView(
+            hintBanner,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                topMargin = dp(44)
+                marginStart = dp(16)
+                marginEnd = dp(16)
+            },
+        )
+
+        val controlsBar =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(24).toFloat()
+                        setColor(Color.parseColor("#EE0D1520"))
+                        setStroke(dp(1), Color.parseColor("#6600E676"))
+                    }
+                elevation = dp(12).toFloat()
+            }
+
+        val cancelBtn =
+            createActionChip(
+                label = context.getString(R.string.action_cancel),
+                bgColor = Color.parseColor("#233348"),
+                textColor = Color.parseColor("#EBF3FF"),
+                horizontalPaddingDp = 14,
+            ) {
+                dismissGateCalibrationOverlay(restorePanel = true)
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = 0
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                minHeight = dp(38)
+            }
+
+        val saveBtn =
+            createActionChip(
+                label = context.getString(R.string.gate_calibration_save),
+                bgColor = Color.parseColor("#00E676"),
+                textColor = Color.parseColor("#032111"),
+                horizontalPaddingDp = 16,
+            ) {
+                val (screenW, screenH) = resolveScreenSize()
+                val (leftNorm, rightNorm) =
+                    calibrationView.getNormalizedGateRects(screenW, screenH)
+                onGateZonesSaved(leftNorm, rightNorm)
+                dismissGateCalibrationOverlay(restorePanel = true)
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(10)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                minHeight = dp(38)
+            }
+
+        controlsBar.addView(cancelBtn)
+        controlsBar.addView(saveBtn)
+
+        root.addView(
+            controlsBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = dp(44)
+            },
+        )
+
+        val params =
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            )
+
+        try {
+            windowManager.addView(root, params)
+            gateCalibrationView = root
+        } catch (ex: Exception) {
+            Log.e(TAG, "Failed to display gate calibration overlay", ex)
+            setTemporarilyHidden(false)
+        }
+    }
+
+    fun dismissGateCalibrationOverlay(restorePanel: Boolean = true) {
+        gateCalibrationView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        gateCalibrationView = null
+        if (restorePanel) {
+            setTemporarilyHidden(false)
+        }
+    }
+
     fun destroy() {
         stateObserverJob?.cancel()
         stateObserverJob = null
         dismissCrosshairPicker()
         dismissRegionSelectorOverlay(restorePanel = false)
+        dismissGateCalibrationOverlay(restorePanel = false)
         panelView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }

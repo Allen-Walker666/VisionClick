@@ -65,3 +65,9 @@ val OnCrimsonContainerLight = Color(0xFF41000E)
 
 val SlateInkDark = Color(0xFF0D1622)
 val SlateMutedDark = Color(0xFF4D6078)
+
+// Gate Tier Visual Accents
+val GateTierPurpleColor = Color(0xFFB388FF)
+val GateTierGoldColor = Color(0xFFFFD54F)
+val GateTierOrangeColor = Color(0xFFFF9100)
+val GateTierDiamondColor = Color(0xFF40C4FF)

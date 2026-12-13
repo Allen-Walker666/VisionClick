@@ -118,6 +118,9 @@ fun SmartClickerScreen(
     onConfirmUpdateDownload: () -> Unit,
     onDismissUpdateDialog: () -> Unit,
     onRetryTessDataDownload: () -> Unit,
+    onToggleGateAutoSelect: (Boolean) -> Unit,
+    onGateCooldownChange: (Long) -> Unit,
+    onResetGateZones: () -> Unit,
 ) {
     var editingRule by remember { mutableStateOf<ClickRule?>(null) }
     val bgGlowPrimary = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
@@ -169,6 +172,15 @@ fun SmartClickerScreen(
                         permissions = uiState.permissions,
                         onOpenOverlaySettings = onOpenOverlaySettings,
                         onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                    )
+                }
+
+                item(key = "gate_auto_select_section") {
+                    GateAutoSelectCard(
+                        gateConfig = uiState.gateConfig,
+                        onToggleEnabled = onToggleGateAutoSelect,
+                        onCooldownChange = onGateCooldownChange,
+                        onResetZones = onResetGateZones,
                     )
                 }
 

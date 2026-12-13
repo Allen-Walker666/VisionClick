@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.GateConfigRepository
 import com.example.data.RuleRepository
 import com.example.model.ClickRule
 import com.example.service.ClickGestureTelemetry
@@ -15,6 +16,7 @@ import com.example.update.AppReleaseInfo
 import com.example.update.AppUpdater
 import com.example.update.UpdateCheckResult
 import com.example.util.PermissionHelper
+import com.example.vision.GateConfig
 import com.example.vision.TessDataManager
 import com.example.vision.TessDataState
 import java.io.File
@@ -69,6 +71,7 @@ data class SmartClickerUiState(
     val lastGesture: ClickGestureTelemetry? = null,
     val update: UpdateUiState = UpdateUiState(),
     val tessDataState: TessDataState = TessDataState.Checking,
+    val gateConfig: GateConfig = GateConfig(),
 ) {
     val enabledRulesCount: Int
         get() = rules.count { it.isEnabled }
@@ -86,6 +89,7 @@ private data class ServiceRuntimeSnapshot(
 class SmartClickerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = RuleRepository.getInstance(application)
+    private val gateConfigRepository = GateConfigRepository.getInstance(application)
     private val permissionStatus = MutableStateFlow(readPermissions())
     private val addDialogVisible = MutableStateFlow(false)
     private val updateState = MutableStateFlow(UpdateUiState())
@@ -130,7 +134,12 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
         }
 
     private val auxiliaryStateFlow =
-        combine(updateState, TessDataManager.state) { update, tess -> update to tess }
+        combine(updateState, TessDataManager.state, gateConfigRepository.config) {
+            update,
+            tess,
+            gateCfg ->
+            Triple(update, tess, gateCfg)
+        }
 
     val uiState: StateFlow<SmartClickerUiState> =
         combine(
@@ -139,7 +148,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
             addDialogVisible,
             serviceSnapshotFlow,
             auxiliaryStateFlow,
-        ) { perms, rules, dialogVisible, runtime, (update, tessState) ->
+        ) { perms, rules, dialogVisible, runtime, (update, tessState, gateCfg) ->
             val effectivePermissions =
                 perms.copy(
                     hasAccessibilityPermission =
@@ -156,6 +165,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                 lastGesture = runtime.lastGesture,
                 update = update,
                 tessDataState = tessState,
+                gateConfig = gateCfg,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -165,6 +175,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                     permissions = permissionStatus.value,
                     rules = repository.getRules(),
                     tessDataState = TessDataManager.state.value,
+                    gateConfig = gateConfigRepository.getConfig(),
                 ),
         )
 
@@ -221,6 +232,18 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
 
     fun resetPresetRules() {
         repository.resetToDefaultPresets()
+    }
+
+    fun setGateAutoSelectEnabled(enabled: Boolean) {
+        gateConfigRepository.setEnabled(enabled)
+    }
+
+    fun setGateCooldownMs(cooldownMs: Long) {
+        gateConfigRepository.setCooldownMs(cooldownMs)
+    }
+
+    fun resetGateZones() {
+        gateConfigRepository.resetZonesToDefault()
     }
 
     fun checkForUpdates(isManual: Boolean) {

@@ -153,4 +153,21 @@
     <string name="tessdata_ready">Офлайн-словарь OCR (RU) готов</string>
     <string name="tessdata_error">Ошибка загрузки словаря: %1$s</string>
     <string name="tessdata_retry">Повторить</string>
+
+    <!-- Gate Auto-Select & Calibration -->
+    <string name="overlay_btn_gates">Врата</string>
+    <string name="gate_calibration_left_label">Левые врата</string>
+    <string name="gate_calibration_right_label">Правые врата</string>
+    <string name="gate_calibration_hint">Наведите рамки на левые и правые врата; тяните за углы для размера</string>
+    <string name="gate_calibration_save">Сохранить зоны</string>
+    <string name="gate_calibration_saved_toast">Зоны врат сохранены</string>
+    <string name="gate_card_title">Автовыбор врат (Приоритет цвета и звёзд)</string>
+    <string name="gate_card_rank_hint">Фиолетовые &lt; Золотые &lt; Оранжевые &lt; Бриллиантовые</string>
+    <string name="gate_card_cooldown_label">Задержка (cooldown)</string>
+    <string name="gate_card_cooldown_value">%1$d мс</string>
+    <string name="gate_card_zones_summary">Зоны: Л (%1$d%%–%2$d%%) • П (%3$d%%–%4$d%%)</string>
+    <string name="gate_card_calibration_tip">Наведение рамок поверх игры — кнопка «Врата» на панели</string>
+    <string name="gate_card_reset_zones">Сбросить зоны</string>
+    <string name="gate_card_decrease_cooldown_cd">Уменьшить задержку врат</string>
+    <string name="gate_card_increase_cooldown_cd">Увеличить задержку врат</string>
 </resources>

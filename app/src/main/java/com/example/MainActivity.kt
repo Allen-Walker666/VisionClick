@@ -260,6 +260,9 @@ class MainActivity : ComponentActivity() {
                         onConfirmUpdateDownload = viewModel::startUpdateDownload,
                         onDismissUpdateDialog = viewModel::dismissUpdateDialog,
                         onRetryTessDataDownload = viewModel::retryTessDataDownload,
+                        onToggleGateAutoSelect = viewModel::setGateAutoSelectEnabled,
+                        onGateCooldownChange = viewModel::setGateCooldownMs,
+                        onResetGateZones = viewModel::resetGateZones,
                     )
                 }
             }
