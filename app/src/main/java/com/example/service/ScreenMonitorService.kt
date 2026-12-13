@@ -514,7 +514,7 @@ class ScreenMonitorService : Service() {
                                 centerY = realY,
                             )
                         if (!stabilityTracker.submitAndConfirm(gateCandidate)) {
-                            // Fast 150ms follow-up frame confirmation before clicking gates.
+                            // Fast 120ms follow-up frame confirmation before clicking gates.
                             delay(GATE_CONFIRM_INTERVAL_MS)
                             continue
                         }
@@ -1192,7 +1192,7 @@ class ScreenMonitorService : Service() {
         private const val VIRTUAL_DISPLAY_NAME = "VisionClickCapture"
         private const val CAPTURE_SCALE_FACTOR = 1
         private const val IMAGE_READER_MAX_IMAGES = 2
-        private const val GATE_CONFIRM_INTERVAL_MS = 150L
+        private const val GATE_CONFIRM_INTERVAL_MS = 120L
         private const val FAST_SCAN_INTERVAL_MS = 220L
         private const val OCR_SCAN_INTERVAL_MS = 600L
         private const val PAUSED_POLL_INTERVAL_MS = 350L

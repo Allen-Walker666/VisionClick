@@ -27,16 +27,18 @@ import org.robolectric.annotation.Config
 class GateDetectorTest {
 
     @Test
-    fun `classifyTierFromHsv enforces high-saturation neon thresholds and rejects dull backgrounds`() {
-        assertEquals(GateTier.PURPLE, GateDetector.classifyTierFromHsv(285f, 0.75f, 0.80f))
-        assertEquals(GateTier.GOLD, GateDetector.classifyTierFromHsv(50f, 0.80f, 0.90f))
-        assertEquals(GateTier.ORANGE, GateDetector.classifyTierFromHsv(24f, 0.85f, 0.85f))
-        assertEquals(GateTier.DIAMOND, GateDetector.classifyTierFromHsv(200f, 0.70f, 0.90f))
+    fun `classifyRingMetrics uses meanHue and meanRG to separate Purple Gold and Orange`() {
+        assertEquals(GateTier.PURPLE, GateDetector.classifyRingMetrics(meanHue = 285f, meanRG = 30f))
+        assertEquals(GateTier.ORANGE, GateDetector.classifyRingMetrics(meanHue = 24f, meanRG = 110f))
+        // Boundary hue 37 deg: high (R - G) >= 72 -> ORANGE; low (R - G) < 72 -> GOLD
+        assertEquals(GateTier.ORANGE, GateDetector.classifyRingMetrics(meanHue = 37f, meanRG = 75f))
+        assertEquals(GateTier.GOLD, GateDetector.classifyRingMetrics(meanHue = 37f, meanRG = 45f))
+        assertEquals(GateTier.GOLD, GateDetector.classifyRingMetrics(meanHue = 52f, meanRG = 30f))
 
-        // Dull sky blue (low saturation), brown/wood (low sat/val), and pale yellow must be NONE
+        // Dull or out-of-range hues must be NONE
+        assertEquals(GateTier.NONE, GateDetector.classifyRingMetrics(meanHue = 120f, meanRG = 0f))
         assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(200f, 0.35f, 0.85f))
-        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(28f, 0.55f, 0.50f))
-        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(50f, 0.50f, 0.65f))
+        assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(28f, 0.40f, 0.50f))
         assertEquals(GateTier.NONE, GateDetector.classifyTierFromHsv(280f, 0.40f, 0.55f))
     }
 
@@ -84,7 +86,7 @@ class GateDetectorTest {
         assertEquals(GateTier.GOLD, result.winner.tier)
         assertEquals(GateTier.PURPLE, result.loser.tier)
         assertEquals("Золотые > Фиолетовые", result.comparisonSummary)
-        assertEquals("Врата: Золотые > Фиолетовые", result.comparisonLog)
+        assertEquals("Клик: Золотые > Фиолетовые", result.comparisonLog)
 
         val expectedCenterX = ((config.rightGateRect.left + config.rightGateRect.right) * 0.5f) * width
         val expectedCenterY = ((config.rightGateRect.top + config.rightGateRect.bottom) * 0.5f) * height
@@ -209,13 +211,88 @@ class GateDetectorTest {
     }
 
     @Test
-    fun `targetStabilityTracker requires 2 consecutive identical frames before confirming`() {
+    fun `analyzeGates counts 3 vs 2 rank diamonds promotes 3-diamond gate to ORANGE and logs stars`() {
+        val width = 400
+        val height = 400
+        val config = GateConfig()
+        val bitmap = createFilledBitmap(width, height, Color.rgb(16, 20, 28))
+
+        // Left: Borderline yellowish-orange ring (base GOLD) with 3 compact glowing diamonds above
+        // -> safeguarded to ORANGE (rank 3)!
+        val goldRing = Color.HSVToColor(floatArrayOf(46f, 0.85f, 0.90f))
+        drawOvalGateRing(bitmap, config.leftGateRect, goldRing, ringThicknessFraction = 0.16f)
+        drawRankDiamonds(bitmap, config.leftGateRect, count = 3)
+
+        // Right: Gold ring with 2 compact glowing diamonds above -> stays GOLD (rank 2)
+        drawOvalGateRing(bitmap, config.rightGateRect, goldRing, ringThicknessFraction = 0.16f)
+        drawRankDiamonds(bitmap, config.rightGateRect, count = 2)
+
+        val result = GateDetector.analyzeGates(bitmap, config)
+        bitmap.recycle()
+
+        assertNotNull(result)
+        assertTrue(result!!.winnerIsLeft)
+        assertEquals(GateTier.ORANGE, result.left.tier)
+        assertEquals(3, result.left.diamondCount)
+        assertEquals(GateTier.GOLD, result.right.tier)
+        assertEquals(2, result.right.diamondCount)
+        assertEquals("Клик: Оранжевые (3★) > Золотые (2★)", result.comparisonLog)
+    }
+
+    @Test
+    fun `analyzeGates forces 5-diamond gate to DIAMOND and breaks equal-tier ties by diamondCount`() {
+        val width = 400
+        val height = 400
+        val config = GateConfig()
+        val bitmap = createFilledBitmap(width, height, Color.rgb(16, 20, 28))
+
+        // Left: Purple-tinted ring with 5 distinct glowing diamonds -> forced to DIAMOND (rank 4)
+        val purpleRing = Color.HSVToColor(floatArrayOf(285f, 0.80f, 0.88f))
+        drawOvalGateRing(bitmap, config.leftGateRect, purpleRing, ringThicknessFraction = 0.16f)
+        drawRankDiamonds(bitmap, config.leftGateRect, count = 5)
+
+        // Right: Orange ring with 3 diamonds
+        val orangeRing = Color.HSVToColor(floatArrayOf(20f, 0.90f, 0.90f))
+        drawOvalGateRing(bitmap, config.rightGateRect, orangeRing, ringThicknessFraction = 0.18f)
+        drawRankDiamonds(bitmap, config.rightGateRect, count = 3)
+
+        val result5vs3 = GateDetector.analyzeGates(bitmap, config)
+        bitmap.recycle()
+
+        assertNotNull(result5vs3)
+        assertTrue(result5vs3!!.winnerIsLeft)
+        assertEquals(GateTier.DIAMOND, result5vs3.left.tier)
+        assertEquals(5, result5vs3.left.diamondCount)
+        assertEquals(GateTier.ORANGE, result5vs3.right.tier)
+        assertEquals(3, result5vs3.right.diamondCount)
+        assertEquals("Клик: Бриллиантовые (5★) > Оранжевые (3★)", result5vs3.comparisonLog)
+
+        // Same color tier (both GOLD): 2 diamonds must beat 1 diamond!
+        val tieBitmap = createFilledBitmap(width, height, Color.rgb(16, 20, 28))
+        val goldRing = Color.HSVToColor(floatArrayOf(50f, 0.85f, 0.92f))
+        drawOvalGateRing(tieBitmap, config.leftGateRect, goldRing, ringThicknessFraction = 0.16f)
+        drawRankDiamonds(tieBitmap, config.leftGateRect, count = 1)
+        drawOvalGateRing(tieBitmap, config.rightGateRect, goldRing, ringThicknessFraction = 0.16f)
+        drawRankDiamonds(tieBitmap, config.rightGateRect, count = 2)
+
+        val tieResult = GateDetector.analyzeGates(tieBitmap, config)
+        tieBitmap.recycle()
+
+        assertNotNull(tieResult)
+        assertFalse(tieResult!!.winnerIsLeft)
+        assertEquals(1, tieResult.left.diamondCount)
+        assertEquals(2, tieResult.right.diamondCount)
+        assertEquals("Клик: Золотые (2★) > Золотые (1★)", tieResult.comparisonLog)
+    }
+
+    @Test
+    fun `targetStabilityTracker confirms dual gates on Frame 2 without resetting when tier shifts from GOLD to ORANGE`() {
         val tracker = TargetStabilityTracker(coordinateTolerancePx = 40f)
 
         val gateFrame1 =
             PendingClickTarget.Gate(
                 leftTier = GateTier.PURPLE,
-                rightTier = GateTier.DIAMOND,
+                rightTier = GateTier.GOLD,
                 winnerIsLeft = false,
                 centerX = 760f,
                 centerY = 820f,
@@ -223,21 +300,24 @@ class GateDetectorTest {
         // Frame 1: not yet confirmed
         assertFalse(tracker.submitAndConfirm(gateFrame1))
 
-        // Different rank on Frame 2 -> resets, still not confirmed
-        val gateChangedRank = gateFrame1.copy(rightTier = GateTier.ORANGE)
-        assertFalse(tracker.submitAndConfirm(gateChangedRank))
-
-        // Same rank & close coordinates on Frame 3 -> confirmed!
-        val gateConfirmed = gateChangedRank.copy(centerX = 765f, centerY = 823f)
-        assertTrue(tracker.submitAndConfirm(gateConfirmed))
+        // Frame 2: color refined from GOLD -> ORANGE (or even shifted winner) -> MUST confirm immediately!
+        val gateFrame2Refined =
+            PendingClickTarget.Gate(
+                leftTier = GateTier.ORANGE,
+                rightTier = GateTier.GOLD,
+                winnerIsLeft = true,
+                centerX = 320f,
+                centerY = 820f,
+            )
+        assertTrue(tracker.submitAndConfirm(gateFrame2Refined))
 
         // After confirmation tracker resets, so next single frame must NOT immediately re-confirm
-        assertFalse(tracker.submitAndConfirm(gateConfirmed))
+        assertFalse(tracker.submitAndConfirm(gateFrame2Refined))
 
         // Empty frame breaks sequence
         assertFalse(tracker.submitAndConfirm(null))
 
-        // Rule stability check
+        // Rule stability still enforces strict ruleId & coordinate tolerance
         val rule1 = PendingClickTarget.Rule(ruleId = "retry_btn", centerX = 540f, centerY = 1600f)
         assertFalse(tracker.submitAndConfirm(rule1))
         assertTrue(tracker.submitAndConfirm(rule1.copy(centerX = 544f, centerY = 1602f)))
@@ -388,5 +468,30 @@ class GateDetectorTest {
             }
         }
         bitmap.setPixels(pixels, 0, rectW, left, top, rectW, rectH)
+    }
+
+    /**
+     * Draws [count] distinct 5x5 glowing diamond clusters spaced evenly in the strip just above
+     * [relRect] (within rect.top - 4% screen height .. rect.top) for connected-component testing.
+     */
+    private fun drawRankDiamonds(
+        bitmap: Bitmap,
+        relRect: RectF,
+        count: Int,
+        color: Int = Color.HSVToColor(floatArrayOf(50f, 0.70f, 0.96f)),
+    ) {
+        val zoneCenterX = ((relRect.left + relRect.right) * 0.5f) * bitmap.width
+        val bandW = (relRect.width() * 0.50f) * bitmap.width
+        val centerY = ((relRect.top - 0.02f) * bitmap.height).toInt().coerceIn(4, bitmap.height - 5)
+        val spacing = if (count > 1) bandW / (count - 1) else 0f
+        val startX = if (count > 1) zoneCenterX - bandW * 0.5f else zoneCenterX
+
+        val gemSize = 4
+        val gemPixels = IntArray(gemSize * gemSize) { color }
+        for (i in 0 until count) {
+            val gx = (startX + i * spacing - gemSize * 0.5f).toInt().coerceIn(0, bitmap.width - gemSize)
+            val gy = (centerY - gemSize / 2).coerceIn(0, bitmap.height - gemSize)
+            bitmap.setPixels(gemPixels, 0, gemSize, gx, gy, gemSize, gemSize)
+        }
     }
 }

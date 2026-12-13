@@ -3,6 +3,10 @@ package com.example.vision
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.RectF
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Gate rarity tiers ordered strictly by ascending priority.
@@ -73,6 +77,9 @@ data class GateZoneAnalysis(
     val totalScore: Float,
     val centerX: Float,
     val centerY: Float,
+    val diamondCount: Int = 0,
+    val meanHue: Float = -1f,
+    val meanRG: Float = 0f,
 )
 
 /**
@@ -91,15 +98,21 @@ data class GateDetectionResult(
 )
 
 /**
- * Analyzes left and right gate regions using pearlescent 5-star Diamond detection (icy cyan +
- * white rim + lavender glow checked before Purple), strict neon HSV thresholds, 4-corner solid
- * background rejection, strict tier-rank priority (DIAMOND > ORANGE > GOLD > PURPLE), and
- * top-third golden star tie-breaking.
+ * Analyzes left and right gate regions using:
+ * 1) Pearlescent 5-star Diamond detection (icy cyan + white rim / lavender glow checked FIRST),
+ * 2) Weighted mean hue & mean (R - G) channel difference across all bright saturated ring pixels
+ *    (Val >= 0.70, Sat >= 0.52, area >= 2.5% of zone) with 4-corner solid background rejection,
+ * 3) Connected-component rank diamond counting (1–5 compact glowing clusters above each gate) to
+ *    promote 5-diamond gates to DIAMOND, guard 3-diamond gates as at least ORANGE, and break ties
+ *    when both gates share the same color tier.
  */
 object GateDetector {
 
     private const val SAMPLE_STEP_PX = 4
-    const val MIN_DOMINANT_AREA_RATIO = 0.035f
+    const val MIN_RING_AREA_RATIO = 0.025f
+    const val MIN_RING_SAT = 0.52f
+    const val MIN_RING_VAL = 0.70f
+    const val ORANGE_MIN_MEAN_RG = 72f
     const val TOP_STAR_BAND_FRACTION = 1f / 3f
     private const val MAX_STAR_SCORE = 50f
     private const val SOLID_BACKGROUND_CORNER_LIMIT = 3
@@ -108,16 +121,37 @@ object GateDetector {
     private const val DIAMOND_CYAN_WHITE_SUM_MIN_RATIO = 0.040f
     private const val DIAMOND_MIN_CYAN_FOR_SUM_RULE = 0.005f
 
+    private const val DIAMOND_BAND_WIDTH_FRACTION = 0.60f
+    private const val DIAMOND_BAND_ABOVE_SCREEN_FRACTION = 0.04f
+    private const val DIAMOND_BAND_INSIDE_ZONE_FRACTION = 0.25f
+    private const val DIAMOND_CLUSTER_MIN_SAT = 0.30f
+    private const val DIAMOND_CLUSTER_MIN_VAL = 0.75f
+    private const val BASE_MIN_CLUSTER_PX = 6
+    private const val BASE_MAX_CLUSTER_PX = 200
+    private const val REFERENCE_SCREEN_WIDTH_PX = 1080f
+
     /**
-     * Classifies a single ARGB pixel into its [GateTier] using high-saturation & high-brightness
-     * neon thresholds so sky, ground, wood menus, and chat elements are rejected.
+     * Classifies a single pixel's HSV values into a neon [GateTier].
      */
     fun classifyTierFromHsv(hue: Float, saturation: Float, value: Float): GateTier {
         return when {
-            hue in 180f..220f && saturation >= 0.55f && value >= 0.75f -> GateTier.DIAMOND
-            hue in 10f..38f && saturation >= 0.70f && value >= 0.70f -> GateTier.ORANGE
-            hue in 43f..62f && saturation >= 0.65f && value >= 0.75f -> GateTier.GOLD
-            hue in 260f..305f && saturation >= 0.60f && value >= 0.65f -> GateTier.PURPLE
+            hue in 180f..235f && saturation >= 0.52f && value >= 0.75f -> GateTier.DIAMOND
+            hue in 8f..38.5f && saturation >= 0.52f && value >= 0.70f -> GateTier.ORANGE
+            hue in 35f..62f && saturation >= 0.52f && value >= 0.70f -> GateTier.GOLD
+            hue in 250f..315f && saturation >= 0.52f && value >= 0.70f -> GateTier.PURPLE
+            else -> GateTier.NONE
+        }
+    }
+
+    /**
+     * Classifies a gate ring from its circular [meanHue] and average `(R - G)` channel delta
+     * ([meanRG]) over all bright saturated ring pixels (`Val >= 0.70`, `Sat >= 0.52`).
+     */
+    fun classifyRingMetrics(meanHue: Float, meanRG: Float): GateTier {
+        return when {
+            meanHue in 250f..315f -> GateTier.PURPLE
+            meanHue in 8f..38.5f && meanRG >= ORANGE_MIN_MEAN_RG -> GateTier.ORANGE
+            meanHue in 35f..62f -> GateTier.GOLD
             else -> GateTier.NONE
         }
     }
@@ -129,7 +163,7 @@ object GateDetector {
         saturation <= 0.22f && value >= 0.92f
 
     fun isLavenderGlowHsv(hue: Float, saturation: Float, value: Float): Boolean =
-        hue in 270f..330f && saturation in 0.22f..0.75f && value >= 0.82f
+        hue in 270f..330f && saturation in 0.20f..0.80f && value >= 0.82f
 
     /**
      * Returns true if the HSV sample matches a bright golden star pixel in the top third of a gate.
@@ -145,10 +179,9 @@ object GateDetector {
      * (`tier != GateTier.NONE`).
      *
      * Comparison order:
-     * 1. Strictly compares `tier.rank` (DIAMOND > ORANGE > GOLD > PURPLE), regardless of ring
-     *    thickness or pixel count.
-     * 2. Uses `starScore` (bright golden pixels in the top third of the zone) ONLY as a tie-breaker
-     *    when `left.tier == right.tier`.
+     * 1. Strictly compares `tier.rank` (DIAMOND > ORANGE > GOLD > PURPLE).
+     * 2. When `left.tier == right.tier`, higher `diamondCount` (1–5 rank diamonds above the gate) wins.
+     * 3. If `diamondCount` is also tied, uses top-third `starScore` as final tie-breaker.
      */
     fun analyzeGates(bitmap: Bitmap, config: GateConfig): GateDetectionResult? {
         if (bitmap.isRecycled || bitmap.width < 8 || bitmap.height < 8) return null
@@ -165,6 +198,8 @@ object GateDetector {
             when {
                 leftAnalysis.tier.rank != rightAnalysis.tier.rank ->
                     leftAnalysis.tier.rank > rightAnalysis.tier.rank
+                leftAnalysis.diamondCount != rightAnalysis.diamondCount ->
+                    leftAnalysis.diamondCount > rightAnalysis.diamondCount
                 else ->
                     leftAnalysis.starScore >= rightAnalysis.starScore
             }
@@ -172,12 +207,14 @@ object GateDetector {
         val winner = if (winnerIsLeft) leftAnalysis else rightAnalysis
         val loser = if (winnerIsLeft) rightAnalysis else leftAnalysis
 
+        val winnerLabel = formatTierWithDiamonds(winner)
+        val loserLabel = formatTierWithDiamonds(loser)
         val comparisonSummary =
-            if (winner.tier != loser.tier) {
-                "${winner.tier.displayName} > ${loser.tier.displayName}"
+            if (winner.tier != loser.tier || winner.diamondCount != loser.diamondCount) {
+                "$winnerLabel > $loserLabel"
             } else {
                 val sideTag = if (winnerIsLeft) "Л" else "П"
-                "${winner.tier.displayName} ★($sideTag)"
+                "$winnerLabel ($sideTag)"
             }
 
         return GateDetectionResult(
@@ -189,14 +226,12 @@ object GateDetector {
             left = leftAnalysis,
             right = rightAnalysis,
             comparisonSummary = comparisonSummary,
-            comparisonLog = "Врата: $comparisonSummary",
+            comparisonLog = "Клик: $comparisonSummary",
         )
     }
 
     /**
-     * Analyzes a single normalized [zoneRect] on [bitmap] with a 4-pixel sampling stride.
-     * Checks pearlescent [GateTier.DIAMOND] (icy cyan + white rim + lavender glow) BEFORE
-     * [GateTier.PURPLE] so 5-star pearlescent gates are never misclassified as purple.
+     * Analyzes a single normalized [zoneRect] on [bitmap].
      */
     fun analyzeZone(
         bitmap: Bitmap,
@@ -219,18 +254,26 @@ object GateDetector {
         val pixels = IntArray(zoneW * zoneH)
         bitmap.getPixels(pixels, 0, zoneW, leftPx, topPx, zoneW, zoneH)
 
-        var purpleCount = 0
-        var goldCount = 0
-        var orangeCount = 0
-        var diamondCount = 0
-
         var icyCyanCount = 0
         var whiteRimCount = 0
         var lavenderGlowCount = 0
 
+        var ringPixelCount = 0
+        var bodyRingCount = 0
+        var bodyHueSinSum = 0.0
+        var bodyHueCosSum = 0.0
+        var bodyRgDiffSum = 0L
+
+        var allHueSinSum = 0.0
+        var allHueCosSum = 0.0
+        var allRgDiffSum = 0L
+
         var totalSamples = 0
 
         val starBandHeight = (zoneH * TOP_STAR_BAND_FRACTION).toInt().coerceAtLeast(1)
+        val starExcludeLeft = (zoneW * 0.20f).toInt()
+        val starExcludeRight = (zoneW * 0.80f).toInt()
+        val starExcludeBottom = (zoneH * 0.28f).toInt()
         var topBandSamples = 0
         var starPixelCount = 0
 
@@ -238,6 +281,7 @@ object GateDetector {
         while (y < zoneH) {
             val rowOffset = y * zoneW
             val inStarBand = y < starBandHeight
+            val inStarExcludeY = y < starExcludeBottom
             var x = 0
             while (x < zoneW) {
                 val pixel = pixels[rowOffset + x]
@@ -250,12 +294,27 @@ object GateDetector {
                 if (isWhiteRimHsv(sat, value)) whiteRimCount++
                 if (isLavenderGlowHsv(hue, sat, value)) lavenderGlowCount++
 
-                when (classifyTierFromHsv(hue, sat, value)) {
-                    GateTier.PURPLE -> purpleCount++
-                    GateTier.GOLD -> goldCount++
-                    GateTier.ORANGE -> orangeCount++
-                    GateTier.DIAMOND -> diamondCount++
-                    GateTier.NONE -> Unit
+                if (value >= MIN_RING_VAL && sat >= MIN_RING_SAT) {
+                    ringPixelCount++
+                    val rad = Math.toRadians(hue.toDouble())
+                    val sVal = sin(rad)
+                    val cVal = cos(rad)
+                    val r = (pixel ushr 16) and 0xFF
+                    val g = (pixel ushr 8) and 0xFF
+                    val rgDiff = (r - g).toLong()
+
+                    allHueSinSum += sVal
+                    allHueCosSum += cVal
+                    allRgDiffSum += rgDiff
+
+                    val inTopCenterStars =
+                        inStarExcludeY && x >= starExcludeLeft && x <= starExcludeRight
+                    if (!inTopCenterStars) {
+                        bodyRingCount++
+                        bodyHueSinSum += sVal
+                        bodyHueCosSum += cVal
+                        bodyRgDiffSum += rgDiff
+                    }
                 }
 
                 if (inStarBand) {
@@ -277,6 +336,7 @@ object GateDetector {
         val icyCyanRatio = icyCyanCount / totalF
         val whiteRimRatio = whiteRimCount / totalF
         val lavenderGlowRatio = lavenderGlowCount / totalF
+        val ringRatio = ringPixelCount / totalF
 
         val isPearlescentDiamond =
             (icyCyanRatio >= DIAMOND_COMPONENT_MIN_RATIO &&
@@ -287,9 +347,10 @@ object GateDetector {
 
         var resolvedTier = GateTier.NONE
         var dominantRatio = 0f
+        var meanHue = -1f
+        var meanRG = 0f
 
-        // Check pearlescent DIAMOND first (strictly before PURPLE) so 5-star cyan/white/lavender
-        // rings are never downgraded to Purple.
+        // 1) Check DIAMOND first (pearlescent cyan + white rim / lavender glow) before all others.
         if (isPearlescentDiamond) {
             val solidDiamondCorners = hasSolidDiamondCorners(pixels, zoneW, zoneH, hsvBuffer)
             if (!solidDiamondCorners) {
@@ -298,33 +359,41 @@ object GateDetector {
             }
         }
 
-        if (resolvedTier == GateTier.NONE) {
-            // Standard neon ring evaluation for DIAMOND, ORANGE, GOLD, PURPLE.
-            var bestTier = GateTier.NONE
-            var bestCount = 0
+        // 2) For remaining gates, require >= 2.5% bright saturated ring pixels and classify using
+        // circular mean Hue + average (R - G) channel difference (excluding top-center star strip
+        // when the main ring body has pixels so golden stars never contaminate Purple/Orange hues).
+        if (resolvedTier == GateTier.NONE && ringRatio >= MIN_RING_AREA_RATIO && ringPixelCount > 0) {
+            val useBody = bodyRingCount >= (ringPixelCount / 3).coerceAtLeast(1)
+            val sinSum = if (useBody) bodyHueSinSum else allHueSinSum
+            val cosSum = if (useBody) bodyHueCosSum else allHueCosSum
+            val rgSum = if (useBody) bodyRgDiffSum else allRgDiffSum
+            val countForAvg = if (useBody) bodyRingCount else ringPixelCount
 
-            fun consider(tier: GateTier, count: Int) {
-                if (count > bestCount || (count == bestCount && count > 0 && tier.rank > bestTier.rank)) {
-                    bestCount = count
-                    bestTier = tier
-                }
+            val angleDeg = Math.toDegrees(atan2(sinSum, cosSum)).toFloat()
+            meanHue = if (angleDeg < 0f) angleDeg + 360f else angleDeg
+            meanRG = rgSum.toFloat() / countForAvg.toFloat()
+
+            val candidateTier = classifyRingMetrics(meanHue = meanHue, meanRG = meanRG)
+            if (
+                candidateTier != GateTier.NONE &&
+                    !hasSolidRingCorners(pixels, zoneW, zoneH, hsvBuffer)
+            ) {
+                resolvedTier = candidateTier
+                dominantRatio = ringRatio
+            }
+        }
+
+        // 3) Count compact glowing rank diamonds (1–5 clusters) above the gate when a valid ring
+        // was detected, and apply rank elevation safeguards.
+        val diamondCount =
+            if (resolvedTier != GateTier.NONE) {
+                countRankDiamonds(bitmap = bitmap, zoneRect = zoneRect, hsvBuffer = hsvBuffer)
+            } else {
+                0
             }
 
-            consider(GateTier.PURPLE, purpleCount)
-            consider(GateTier.GOLD, goldCount)
-            consider(GateTier.ORANGE, orangeCount)
-            consider(GateTier.DIAMOND, diamondCount)
-
-            dominantRatio = bestCount / totalF
-            val passesAreaThreshold = dominantRatio >= MIN_DOMINANT_AREA_RATIO
-            val isSolidBackgroundFill =
-                passesAreaThreshold &&
-                    bestTier != GateTier.NONE &&
-                    hasSolidColorCorners(pixels, zoneW, zoneH, bestTier, hsvBuffer)
-
-            if (passesAreaThreshold && !isSolidBackgroundFill) {
-                resolvedTier = bestTier
-            }
+        if (resolvedTier != GateTier.NONE && diamondCount in 1..5) {
+            resolvedTier = applyDiamondRankSafeguard(baseTier = resolvedTier, diamondCount = diamondCount)
         }
 
         val starRatio =
@@ -338,7 +407,7 @@ object GateDetector {
             if (resolvedTier == GateTier.NONE) {
                 0f
             } else {
-                resolvedTier.rank * 100f + starScore
+                resolvedTier.rank * 100f + diamondCount * 10f + starScore
             }
 
         return GateZoneAnalysis(
@@ -348,7 +417,166 @@ object GateDetector {
             totalScore = totalScore,
             centerX = (leftPx + rightPx) * 0.5f,
             centerY = (topPx + bottomPx) * 0.5f,
+            diamondCount = diamondCount,
+            meanHue = meanHue,
+            meanRG = meanRG,
         )
+    }
+
+    /**
+     * Applies diamond-count rank safeguards:
+     * - 5 diamonds -> forces [GateTier.DIAMOND] (rank 4).
+     * - 3 diamonds -> ensures at least [GateTier.ORANGE] (rank 3) so Orange isn't confused with Gold.
+     */
+    fun applyDiamondRankSafeguard(baseTier: GateTier, diamondCount: Int): GateTier {
+        if (baseTier == GateTier.NONE) return GateTier.NONE
+        return when (diamondCount) {
+            5 -> GateTier.DIAMOND
+            3 -> if (baseTier.rank < GateTier.ORANGE.rank) GateTier.ORANGE else baseTier
+            else -> baseTier
+        }
+    }
+
+    /**
+     * Counts compact glowing rank diamond clusters (1–5) in the strip centered horizontally across
+     * 60% of [zoneRect], spanning vertically from `(rect.top - 4% screen height)` to
+     * `(rect.top + 25% zone height)`.
+     *
+     * Uses 4-connected BFS on pixels with `Val >= 0.75` and `Sat >= 0.30` and filters by
+     * resolution-scaled cluster pixel count (`6..200` at 1080p baseline) and compact aspect ratio.
+     * Returns `0` if no clusters or more than 5 noisy clusters are found.
+     */
+    fun countRankDiamonds(
+        bitmap: Bitmap,
+        zoneRect: RectF,
+        hsvBuffer: FloatArray = FloatArray(3),
+    ): Int {
+        val screenW = bitmap.width
+        val screenH = bitmap.height
+        if (screenW < 16 || screenH < 16) return 0
+
+        val zoneLeftPx = zoneRect.left * screenW
+        val zoneRightPx = zoneRect.right * screenW
+        val zoneCenterX = (zoneLeftPx + zoneRightPx) * 0.5f
+        val halfBandW = (zoneRightPx - zoneLeftPx) * (DIAMOND_BAND_WIDTH_FRACTION * 0.5f)
+
+        val bandLeft = (zoneCenterX - halfBandW).roundToInt().coerceIn(0, screenW - 1)
+        val bandRight = (zoneCenterX + halfBandW).roundToInt().coerceIn(bandLeft + 1, screenW)
+
+        val bandTopNorm = zoneRect.top - DIAMOND_BAND_ABOVE_SCREEN_FRACTION
+        val bandBottomNorm = zoneRect.top + zoneRect.height() * DIAMOND_BAND_INSIDE_ZONE_FRACTION
+        val bandTop = (bandTopNorm * screenH).roundToInt().coerceIn(0, screenH - 1)
+        val bandBottom = (bandBottomNorm * screenH).roundToInt().coerceIn(bandTop + 1, screenH)
+
+        val bandW = bandRight - bandLeft
+        val bandH = bandBottom - bandTop
+        if (bandW < 4 || bandH < 4) return 0
+
+        val pixels = IntArray(bandW * bandH)
+        bitmap.getPixels(pixels, 0, bandW, bandLeft, bandTop, bandW, bandH)
+
+        val total = bandW * bandH
+        val mask = BooleanArray(total)
+        for (i in 0 until total) {
+            Color.colorToHSV(pixels[i], hsvBuffer)
+            if (hsvBuffer[2] >= DIAMOND_CLUSTER_MIN_VAL && hsvBuffer[1] >= DIAMOND_CLUSTER_MIN_SAT) {
+                mask[i] = true
+            }
+        }
+
+        val scale = (screenW / REFERENCE_SCREEN_WIDTH_PX).coerceIn(0.4f, 1.6f)
+        val minClusterPx = BASE_MIN_CLUSTER_PX
+        val maxClusterPx =
+            (BASE_MAX_CLUSTER_PX * scale * scale)
+                .roundToInt()
+                .coerceIn(BASE_MAX_CLUSTER_PX, 500)
+        val maxClusterWidth = (bandW * 0.35f).roundToInt().coerceAtLeast(10)
+        val maxClusterHeight = (bandH * 0.65f).roundToInt().coerceAtLeast(10)
+
+        val visited = BooleanArray(total)
+        val queue = IntArray(total)
+        var validClusters = 0
+
+        for (startIdx in 0 until total) {
+            if (!mask[startIdx] || visited[startIdx]) continue
+
+            var head = 0
+            var tail = 0
+            queue[tail++] = startIdx
+            visited[startIdx] = true
+
+            var clusterSize = 0
+            var minX = startIdx % bandW
+            var maxX = minX
+            var minY = startIdx / bandW
+            var maxY = minY
+
+            while (head < tail) {
+                val curr = queue[head++]
+                clusterSize++
+                val cx = curr % bandW
+                val cy = curr / bandW
+                if (cx < minX) minX = cx
+                if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy
+                if (cy > maxY) maxY = cy
+
+                if (cx > 0) {
+                    val leftIdx = curr - 1
+                    if (mask[leftIdx] && !visited[leftIdx]) {
+                        visited[leftIdx] = true
+                        queue[tail++] = leftIdx
+                    }
+                }
+                if (cx + 1 < bandW) {
+                    val rightIdx = curr + 1
+                    if (mask[rightIdx] && !visited[rightIdx]) {
+                        visited[rightIdx] = true
+                        queue[tail++] = rightIdx
+                    }
+                }
+                if (cy > 0) {
+                    val upIdx = curr - bandW
+                    if (mask[upIdx] && !visited[upIdx]) {
+                        visited[upIdx] = true
+                        queue[tail++] = upIdx
+                    }
+                }
+                if (cy + 1 < bandH) {
+                    val downIdx = curr + bandW
+                    if (mask[downIdx] && !visited[downIdx]) {
+                        visited[downIdx] = true
+                        queue[tail++] = downIdx
+                    }
+                }
+            }
+
+            if (clusterSize in minClusterPx..maxClusterPx) {
+                val bboxW = maxX - minX + 1
+                val bboxH = maxY - minY + 1
+                val aspect = bboxW.toFloat() / bboxH.toFloat()
+                if (
+                    bboxW <= maxClusterWidth &&
+                        bboxH <= maxClusterHeight &&
+                        aspect in 0.35f..2.8f
+                ) {
+                    validClusters++
+                    if (validClusters > 5) {
+                        return 0
+                    }
+                }
+            }
+        }
+
+        return if (validClusters in 1..5) validClusters else 0
+    }
+
+    private fun formatTierWithDiamonds(analysis: GateZoneAnalysis): String {
+        return if (analysis.diamondCount in 1..5) {
+            "${analysis.tier.displayName} (${analysis.diamondCount}★)"
+        } else {
+            analysis.tier.displayName
+        }
     }
 
     private fun extractCornerPixels(pixels: IntArray, zoneW: Int, zoneH: Int): IntArray {
@@ -364,18 +592,17 @@ object GateDetector {
         )
     }
 
-    private fun hasSolidColorCorners(
+    private fun hasSolidRingCorners(
         pixels: IntArray,
         zoneW: Int,
         zoneH: Int,
-        candidateTier: GateTier,
         hsvBuffer: FloatArray,
     ): Boolean {
         val cornerPixels = extractCornerPixels(pixels, zoneW, zoneH)
         var matchingCorners = 0
         for (pixel in cornerPixels) {
             Color.colorToHSV(pixel, hsvBuffer)
-            if (classifyTierFromHsv(hsvBuffer[0], hsvBuffer[1], hsvBuffer[2]) == candidateTier) {
+            if (hsvBuffer[2] >= MIN_RING_VAL && hsvBuffer[1] >= MIN_RING_SAT) {
                 matchingCorners++
             }
         }

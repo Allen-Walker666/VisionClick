@@ -66,18 +66,21 @@ class TargetStabilityTracker(
     }
 
     private fun isSameTarget(a: PendingClickTarget, b: PendingClickTarget): Boolean {
+        if (a is PendingClickTarget.Gate && b is PendingClickTarget.Gate) {
+            // Confirm as soon as BOTH gate zones are valid (left != NONE && right != NONE) on
+            // 2 consecutive fast frames, without resetting if Frame 1 was GOLD and Frame 2 ORANGE.
+            return a.leftTier != GateTier.NONE &&
+                a.rightTier != GateTier.NONE &&
+                b.leftTier != GateTier.NONE &&
+                b.rightTier != GateTier.NONE
+        }
+
         val distance = hypot(a.centerX - b.centerX, a.centerY - b.centerY)
         if (distance > coordinateTolerancePx) return false
 
-        return when {
-            a is PendingClickTarget.Gate && b is PendingClickTarget.Gate ->
-                a.leftTier == b.leftTier &&
-                    a.rightTier == b.rightTier &&
-                    a.winnerIsLeft == b.winnerIsLeft
-            a is PendingClickTarget.Rule && b is PendingClickTarget.Rule ->
-                a.ruleId == b.ruleId
-            else -> false
-        }
+        return a is PendingClickTarget.Rule &&
+            b is PendingClickTarget.Rule &&
+            a.ruleId == b.ruleId
     }
 
     companion object {
