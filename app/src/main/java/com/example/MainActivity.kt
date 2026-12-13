@@ -15,6 +15,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -22,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -221,33 +227,41 @@ class MainActivity : ComponentActivity() {
                     service.performSmartClick(centerX, centerY)
                 }
 
-                SmartClickerScreen(
-                    uiState = uiState,
-                    snackbarHostState = snackbarHostState,
-                    onOpenOverlaySettings = ::openOverlaySettings,
-                    onOpenAccessibilitySettings = ::openAccessibilitySettings,
-                    onAddRuleClick = viewModel::openAddRuleDialog,
-                    onDismissAddDialog = viewModel::dismissAddRuleDialog,
-                    onSaveNewRule = viewModel::addRule,
-                    onToggleRule = viewModel::toggleRule,
-                    onUpdateRule = viewModel::updateRule,
-                    onUpdateRuleThreshold = viewModel::updateRuleThreshold,
-                    onDeleteRule = { rule ->
-                        viewModel.deleteRule(rule.id)
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar(
-                                message = getString(R.string.snackbar_rule_deleted, rule.name),
-                                duration = SnackbarDuration.Short,
-                            )
-                        }
-                    },
-                    onResetPresets = viewModel::resetPresetRules,
-                    onToggleFloatingPanel = ::handleToggleFloatingPanel,
-                    onTestClick = ::handleTestClick,
-                    onCheckUpdatesClick = { viewModel.checkForUpdates(isManual = true) },
-                    onConfirmUpdateDownload = viewModel::startUpdateDownload,
-                    onDismissUpdateDialog = viewModel::dismissUpdateDialog,
-                )
+                Box(
+                    modifier =
+                        Modifier.fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .statusBarsPadding()
+                ) {
+                    SmartClickerScreen(
+                        uiState = uiState,
+                        snackbarHostState = snackbarHostState,
+                        onOpenOverlaySettings = ::openOverlaySettings,
+                        onOpenAccessibilitySettings = ::openAccessibilitySettings,
+                        onAddRuleClick = viewModel::openAddRuleDialog,
+                        onDismissAddDialog = viewModel::dismissAddRuleDialog,
+                        onSaveNewRule = viewModel::addRule,
+                        onToggleRule = viewModel::toggleRule,
+                        onUpdateRule = viewModel::updateRule,
+                        onUpdateRuleThreshold = viewModel::updateRuleThreshold,
+                        onDeleteRule = { rule ->
+                            viewModel.deleteRule(rule.id)
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    message = getString(R.string.snackbar_rule_deleted, rule.name),
+                                    duration = SnackbarDuration.Short,
+                                )
+                            }
+                        },
+                        onResetPresets = viewModel::resetPresetRules,
+                        onToggleFloatingPanel = ::handleToggleFloatingPanel,
+                        onTestClick = ::handleTestClick,
+                        onCheckUpdatesClick = { viewModel.checkForUpdates(isManual = true) },
+                        onConfirmUpdateDownload = viewModel::startUpdateDownload,
+                        onDismissUpdateDialog = viewModel::dismissUpdateDialog,
+                        onRetryTessDataDownload = viewModel::retryTessDataDownload,
+                    )
+                }
             }
         }
     }

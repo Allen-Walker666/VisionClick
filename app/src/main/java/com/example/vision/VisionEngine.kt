@@ -1,18 +1,21 @@
 package com.example.vision
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.Rect
+import android.util.Log
 import com.example.model.ClickRule
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.TextRecognizer
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.Closeable
+import java.io.File
 import java.util.Locale
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Lightweight OCR or Accessibility text region with screen/bitmap bounding coordinates.
@@ -55,7 +58,8 @@ data class DetectedScreenText(
 )
 
 /**
- * Result of a successful rule match (either OCR text or PNG template match) in bitmap coordinates.
+ * Result of a successful rule match (either Tesseract OCR text or PNG template match) in bitmap
+ * coordinates.
  */
 data class VisionMatch(
     val rule: ClickRule,
@@ -66,26 +70,32 @@ data class VisionMatch(
 )
 
 /**
- * Hybrid screen recognition engine combining:
- * 1) Pure-Kotlin RGB Template Matching ([TemplateMatcher]) for PNG button templates (works with
- *    any Russian/decorative game font or icon regardless of OCR script limitations),
- * 2) Native Accessibility UI text regions (exact Cyrillic/Latin UI labels),
- * 3) Google ML Kit Text Recognition on crisp 1:1 native Bitmaps (without destructive contrast
- *    filtering) plus Cyrillic↔Latin visual-homoglyph matching.
+ * Hybrid offline screen recognition engine combining:
+ * 1) Tesseract4Android ([TessBaseAPI]) initialized with `filesDir` and language `"rus"`, running on
+ *    a fast ~800 px downscaled high-contrast grayscale bitmap with `ResultIterator` word/line
+ *    bounding boxes (confidence > 55) mapped back to source bitmap pixels,
+ * 2) Pure-Kotlin RGB Template Matching ([TemplateMatcher]) for PNG button templates,
+ * 3) Native Accessibility UI text regions when available.
+ *
+ * All [TessBaseAPI] calls are serialized under [tessLock] because Tesseract is not thread-safe.
  */
 class VisionEngine(
-    private val textRecognizer: TextRecognizer =
-        TextRecognition.getClient(TextRecognizerOptions.Builder().build()),
+    private val dataPath: String,
+    private val language: String = TessDataManager.RUSSIAN_LANG_CODE,
     private val templateMatcher: TemplateMatcher = TemplateMatcher(),
 ) : Closeable {
 
+    private val tessLock = Any()
+    private var tessBaseApi: TessBaseAPI? = null
+    private var isClosed: Boolean = false
+
     /**
-     * Evaluates ALL enabled [activeRules] strictly top-to-bottom against the crisp native 1:1
-     * [bitmap] (and optional [extraRegions] from Accessibility):
+     * Evaluates ALL enabled [activeRules] strictly top-to-bottom against [bitmap] (and optional
+     * [extraRegions] from Accessibility):
      * - Never aborts on the first non-matching rule; every enabled rule is checked independently.
      * - If a rule has `templatePath`, runs RGB [TemplateMatcher] (respecting optional `triggerText`).
      * - If a rule has `actionText` (or `triggerText` + `actionText`), runs text matching against
-     *   Accessibility regions and ML Kit OCR text blocks/lines.
+     *   Accessibility regions and offline Tesseract OCR words/lines.
      * - Returns immediately as soon as ANY enabled rule matches.
      *
      * Note: Caller remains responsible for recycling [bitmap] after this method returns.
@@ -122,9 +132,10 @@ class VisionEngine(
                 cachedOcrRegions =
                     try {
                         recognizeBitmapRegions(bitmap)
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {
+                    } catch (ex: Exception) {
+                        Log.e(TAG, "Tesseract OCR frame scan failed", ex)
                         emptyList()
                     }
             }
@@ -151,8 +162,8 @@ class VisionEngine(
     }
 
     /**
-     * Runs ML Kit text recognition on the original sharp 1:1 [bitmap], merges any [extraRegions],
-     * filters strings shorter than 2 characters, deduplicates, and sorts strictly top-to-bottom.
+     * Runs offline Tesseract OCR on [bitmap], merges any [extraRegions], filters short tokens,
+     * deduplicates, and sorts top-to-bottom for the interactive "Crosshair" picker.
      */
     suspend fun detectScreenTexts(
         bitmap: Bitmap,
@@ -167,80 +178,230 @@ class VisionEngine(
         return extractSelectableTexts(regions = combined, ignoredBounds = ignoredBitmapBounds)
     }
 
-    private suspend fun recognizeBitmapRegions(sourceBitmap: Bitmap): List<RecognizedTextRegion> {
-        val inputImage = InputImage.fromBitmap(sourceBitmap, 0)
-        val visionText = recognizeText(inputImage)
-        return extractRegions(visionText)
-    }
+    private suspend fun recognizeBitmapRegions(sourceBitmap: Bitmap): List<RecognizedTextRegion> =
+        withContext(Dispatchers.Default) {
+            if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) {
+                return@withContext emptyList()
+            }
 
-    private suspend fun recognizeText(image: InputImage): Text =
-        suspendCancellableCoroutine { continuation ->
-            textRecognizer
-                .process(image)
-                .addOnSuccessListener { result ->
-                    if (continuation.isActive) {
-                        continuation.resume(result)
+            val prepared = prepareForTesseract(sourceBitmap)
+            val invScaleX = sourceBitmap.width.toFloat() / prepared.width.toFloat()
+            val invScaleY = sourceBitmap.height.toFloat() / prepared.height.toFloat()
+
+            try {
+                synchronized(tessLock) {
+                    val api = ensureInitializedLocked() ?: return@synchronized emptyList()
+                    try {
+                        api.setImage(prepared)
+                        // Trigger native recognition pass so ResultIterator is populated.
+                        api.utF8Text
+                        extractRegionsFromIterator(
+                            api = api,
+                            invScaleX = invScaleX,
+                            invScaleY = invScaleY,
+                            sourceWidth = sourceBitmap.width,
+                            sourceHeight = sourceBitmap.height,
+                        )
+                    } finally {
+                        runCatching { api.clear() }
                     }
                 }
-                .addOnFailureListener { exception ->
-                    if (continuation.isActive) {
-                        continuation.resumeWithException(exception)
-                    }
+            } finally {
+                if (prepared !== sourceBitmap && !prepared.isRecycled) {
+                    prepared.recycle()
                 }
-                .addOnCanceledListener {
-                    if (continuation.isActive) {
-                        continuation.cancel()
-                    }
-                }
+            }
         }
 
-    private fun extractRegions(visionText: Text): List<RecognizedTextRegion> {
+    private fun ensureInitializedLocked(): TessBaseAPI? {
+        if (isClosed) return null
+        tessBaseApi?.let { return it }
+
+        val modelFile = File(File(dataPath, TessDataManager.TESSDATA_DIR_NAME), "$language.traineddata")
+        if (!modelFile.exists() || modelFile.length() == 0L) {
+            Log.w(TAG, "Tesseract model not ready yet: ${modelFile.absolutePath}")
+            return null
+        }
+
+        val api = TessBaseAPI()
+        val initialized =
+            try {
+                api.init(dataPath, language)
+            } catch (ex: Exception) {
+                Log.e(TAG, "TessBaseAPI.init failed for lang=$language", ex)
+                false
+            }
+
+        if (!initialized) {
+            runCatching { api.recycle() }
+            return null
+        }
+
+        // Sparse-text mode detects scattered game HUD labels & buttons much more reliably than
+        // full document-column segmentation.
+        api.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
+        tessBaseApi = api
+        Log.i(TAG, "TessBaseAPI initialized (lang=$language, dataPath=$dataPath)")
+        return api
+    }
+
+    private fun extractRegionsFromIterator(
+        api: TessBaseAPI,
+        invScaleX: Float,
+        invScaleY: Float,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ): List<RecognizedTextRegion> {
+        val iterator = api.resultIterator ?: return emptyList()
         val regions = ArrayList<RecognizedTextRegion>()
-        for (block in visionText.textBlocks) {
-            block.boundingBox?.let { rect ->
-                if (block.text.isNotBlank() && isValidRect(rect)) {
-                    regions.add(
-                        RecognizedTextRegion(
-                            text = block.text,
-                            left = rect.left,
-                            top = rect.top,
-                            right = rect.right,
-                            bottom = rect.bottom,
-                            isLine = false,
-                        )
-                    )
-                }
-            }
-            for (line in block.lines) {
-                line.boundingBox?.let { rect ->
-                    if (line.text.isNotBlank() && isValidRect(rect)) {
-                        regions.add(
-                            RecognizedTextRegion(
-                                text = line.text,
-                                left = rect.left,
-                                top = rect.top,
-                                right = rect.right,
-                                bottom = rect.bottom,
-                                isLine = true,
-                            )
-                        )
-                    }
-                }
-            }
+        try {
+            // 1) Individual words (tight bounding boxes for single-word game buttons like «Повтор»).
+            collectIteratorLevel(
+                iterator = iterator,
+                level = TessBaseAPI.PageIteratorLevel.RIL_WORD,
+                isTightLine = true,
+                invScaleX = invScaleX,
+                invScaleY = invScaleY,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                out = regions,
+            )
+
+            // 2) Full text lines (covers multi-word phrases like «Попробовать снова»).
+            collectIteratorLevel(
+                iterator = iterator,
+                level = TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE,
+                isTightLine = false,
+                invScaleX = invScaleX,
+                invScaleY = invScaleY,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                out = regions,
+            )
+        } finally {
+            runCatching { iterator.delete() }
         }
         return regions
     }
 
-    private fun isValidRect(rect: Rect): Boolean = rect.width() > 0 && rect.height() > 0
+    private fun collectIteratorLevel(
+        iterator: com.googlecode.tesseract.android.ResultIterator,
+        level: Int,
+        isTightLine: Boolean,
+        invScaleX: Float,
+        invScaleY: Float,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        out: MutableList<RecognizedTextRegion>,
+    ) {
+        iterator.begin()
+        do {
+            val confidence = iterator.confidence(level)
+            if (confidence <= MIN_OCR_CONFIDENCE) continue
+
+            val rawText = iterator.getUTF8Text(level) ?: continue
+            val cleaned = rawText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+            if (cleaned.isBlank()) continue
+
+            val rect: Rect = iterator.getBoundingRect(level) ?: continue
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+
+            val left = (rect.left * invScaleX).roundToInt().coerceIn(0, sourceWidth - 1)
+            val top = (rect.top * invScaleY).roundToInt().coerceIn(0, sourceHeight - 1)
+            val right = (rect.right * invScaleX).roundToInt().coerceIn(left + 1, sourceWidth)
+            val bottom = (rect.bottom * invScaleY).roundToInt().coerceIn(top + 1, sourceHeight)
+
+            out.add(
+                RecognizedTextRegion(
+                    text = cleaned,
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                    isLine = isTightLine,
+                )
+            )
+        } while (iterator.next(level))
+    }
+
+    /**
+     * Scales the screen frame down to ~[OCR_TARGET_WIDTH_PX] (preserving aspect ratio) and converts
+     * it to high-contrast grayscale ARGB_8888 for fast, accurate Tesseract recognition on games.
+     */
+    private fun prepareForTesseract(source: Bitmap): Bitmap {
+        val (targetW, targetH) = computeOcrDimensions(source.width, source.height)
+        val scaled =
+            if (targetW == source.width && targetH == source.height) {
+                source
+            } else {
+                Bitmap.createScaledBitmap(source, targetW, targetH, true)
+            }
+
+        val processed = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(processed)
+            val paint =
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    val grayscale = ColorMatrix().apply { setSaturation(0f) }
+                    val c = OCR_CONTRAST_FACTOR
+                    val t = (-0.5f * c + 0.5f) * 255f
+                    val contrast =
+                        ColorMatrix(
+                            floatArrayOf(
+                                c, 0f, 0f, 0f, t,
+                                0f, c, 0f, 0f, t,
+                                0f, 0f, c, 0f, t,
+                                0f, 0f, 0f, 1f, 0f,
+                            )
+                        )
+                    grayscale.postConcat(contrast)
+                    colorFilter = ColorMatrixColorFilter(grayscale)
+                }
+            canvas.drawBitmap(scaled, 0f, 0f, paint)
+            return processed
+        } catch (ex: Exception) {
+            if (!processed.isRecycled) processed.recycle()
+            throw ex
+        } finally {
+            if (scaled !== source && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+        }
+    }
 
     override fun close() {
+        synchronized(tessLock) {
+            isClosed = true
+            runCatching { tessBaseApi?.recycle() }
+            tessBaseApi = null
+        }
         templateMatcher.clearCache()
-        textRecognizer.close()
     }
 
     companion object {
+        private const val TAG = "VisionEngine"
+        const val OCR_TARGET_WIDTH_PX = 800
+        const val MIN_OCR_CONFIDENCE = 55f
+        private const val OCR_CONTRAST_FACTOR = 1.45f
         private const val MIN_CROSSHAIR_TEXT_LENGTH = 2
         private const val MAX_CROSSHAIR_CANDIDATES = 40
+
+        /**
+         * Computes aspect-preserving OCR bitmap dimensions targeting [targetWidth] (~720–900 px)
+         * without upscaling smaller frames.
+         */
+        fun computeOcrDimensions(
+            sourceWidth: Int,
+            sourceHeight: Int,
+            targetWidth: Int = OCR_TARGET_WIDTH_PX,
+        ): Pair<Int, Int> {
+            val safeW = sourceWidth.coerceAtLeast(1)
+            val safeH = sourceHeight.coerceAtLeast(1)
+            if (safeW <= targetWidth) return safeW to safeH
+            val ratio = targetWidth.toFloat() / safeW.toFloat()
+            val scaledH = (safeH * ratio).roundToInt().coerceAtLeast(1)
+            return targetWidth to scaledH
+        }
 
         /**
          * Pure top-to-bottom rule evaluator that iterates through EVERY enabled rule independently:
@@ -366,7 +527,7 @@ class VisionEngine(
          * - Excludes regions whose center lies inside [ignoredBounds] (e.g., floating overlay).
          * - If `triggerText` is non-blank, verifies that some screen text matches it.
          * - If `triggerText` is blank, skips directly to searching `actionText`.
-         * - Prefers tighter [RecognizedTextRegion.isLine] hits for `actionText` before falling back to blocks.
+         * - Prefers tighter word/line hits for `actionText` before falling back to wider lines.
          * - Returns null if no rule matches (never produces blind clicks).
          */
         fun matchRules(
@@ -387,10 +548,8 @@ class VisionEngine(
         }
 
         /**
-         * Checks whether [candidate] matches [query]:
-         * 1) Direct case-insensitive substring check (covers exact Cyrillic & Latin matches).
-         * 2) Visual Cyrillic↔Latin homoglyph skeleton check (handles rendered Cyrillic game fonts
-         *    read as Latin lookalikes by ML Kit Latin OCR, e.g. "ПОВТОР" ↔ "NOBTOP").
+         * Checks whether [candidate] matches [query] case-insensitively, with tolerant fuzzy
+         * matching for minor OCR character noise on stylized game fonts.
          */
         fun matchesQuery(candidate: String, query: String): Boolean {
             val trimmedQuery = query.trim()
@@ -482,20 +641,14 @@ class VisionEngine(
         }
 
         /**
-         * Extracts clean, deduplicated text labels from recognized lines (falling back to blocks),
-         * filters out strings shorter than 2 characters, and sorts strictly top-to-bottom.
+         * Extracts clean, deduplicated text labels from recognized words/lines, filters out
+         * strings shorter than 2 characters, and sorts strictly top-to-bottom.
          */
         fun extractSelectableTexts(
             regions: List<RecognizedTextRegion>,
             ignoredBounds: PixelBounds? = null,
         ): List<DetectedScreenText> {
-            val filtered =
-                if (ignoredBounds == null) {
-                    regions
-                } else {
-                    regions.filterNot { ignoredBounds.contains(it.centerX, it.centerY) }
-                }
-
+            val filtered = filterVisibleRegions(regions, ignoredBounds)
             val preferred = filtered.filter { it.isLine }.ifEmpty { filtered }
             val seenKeys = LinkedHashSet<String>()
             val result = ArrayList<DetectedScreenText>()
@@ -524,7 +677,7 @@ class VisionEngine(
         }
 
         /**
-         * Converts coordinates from a capture bitmap back to real display pixels (1:1 at native res).
+         * Converts coordinates from a capture bitmap back to real display pixels.
          */
         fun mapToScreenCoordinates(
             bitmapX: Float,

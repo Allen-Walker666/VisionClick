@@ -15,6 +15,8 @@ import com.example.update.AppReleaseInfo
 import com.example.update.AppUpdater
 import com.example.update.UpdateCheckResult
 import com.example.util.PermissionHelper
+import com.example.vision.TessDataManager
+import com.example.vision.TessDataState
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -66,6 +68,7 @@ data class SmartClickerUiState(
     val isAddDialogVisible: Boolean = false,
     val lastGesture: ClickGestureTelemetry? = null,
     val update: UpdateUiState = UpdateUiState(),
+    val tessDataState: TessDataState = TessDataState.Checking,
 ) {
     val enabledRulesCount: Int
         get() = rules.count { it.isEnabled }
@@ -92,9 +95,11 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
 
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var tessDownloadJob: Job? = null
     private var pendingInstallApk: File? = null
 
     init {
+        ensureTessDataReady()
         checkForUpdates(isManual = false)
     }
 
@@ -124,14 +129,17 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
             )
         }
 
+    private val auxiliaryStateFlow =
+        combine(updateState, TessDataManager.state) { update, tess -> update to tess }
+
     val uiState: StateFlow<SmartClickerUiState> =
         combine(
             permissionStatus,
             repository.rules,
             addDialogVisible,
             serviceSnapshotFlow,
-            updateState,
-        ) { perms, rules, dialogVisible, runtime, update ->
+            auxiliaryStateFlow,
+        ) { perms, rules, dialogVisible, runtime, (update, tessState) ->
             val effectivePermissions =
                 perms.copy(
                     hasAccessibilityPermission =
@@ -147,6 +155,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                 isAddDialogVisible = dialogVisible,
                 lastGesture = runtime.lastGesture,
                 update = update,
+                tessDataState = tessState,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -155,8 +164,21 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                 SmartClickerUiState(
                     permissions = permissionStatus.value,
                     rules = repository.getRules(),
+                    tessDataState = TessDataManager.state.value,
                 ),
         )
+
+    fun retryTessDataDownload() {
+        ensureTessDataReady()
+    }
+
+    private fun ensureTessDataReady() {
+        if (tessDownloadJob?.isActive == true) return
+        tessDownloadJob =
+            viewModelScope.launch {
+                TessDataManager.ensureRussianModelReady(getApplication())
+            }
+    }
 
     fun refreshPermissions() {
         permissionStatus.value = readPermissions()

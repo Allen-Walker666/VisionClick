@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.smartclicker.k7m2vx"
     minSdk = 26
     targetSdk = 35
-    versionCode = 4
-    versionName = "1.3.0"
+    versionCode = 5
+    versionName = "1.4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -121,7 +121,7 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.mlkit.text.recognition)
+  implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0")
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

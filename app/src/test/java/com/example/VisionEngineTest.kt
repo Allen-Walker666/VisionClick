@@ -370,4 +370,15 @@ class VisionEngineTest {
             assertEquals(730f, match.centerY, 0.01f)
             assertEquals(0.68f, ClickRule.DEFAULT_MATCH_THRESHOLD, 0.001f)
         }
+
+    @Test
+    fun `computeOcrDimensions downscales wide frames to 800px preserving aspect ratio`() {
+        val (w1, h1) = VisionEngine.computeOcrDimensions(1080, 2400)
+        assertEquals(800, w1)
+        assertEquals(1778, h1)
+
+        val (w2, h2) = VisionEngine.computeOcrDimensions(640, 480)
+        assertEquals(640, w2)
+        assertEquals(480, h2)
+    }
 }

@@ -77,4 +77,23 @@ class ExampleRobolectricTest {
         assertFalse(dummyTemplate.exists())
         assertEquals(2, repo.getRules().size)
     }
+
+    @Test
+    fun `tessDataManager checks filesDir tessdata rus traineddata validity`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val modelFile = com.example.vision.TessDataManager.getRussianModelFile(context)
+        if (modelFile.exists()) modelFile.delete()
+
+        assertEquals(
+            java.io.File(context.filesDir, "tessdata/rus.traineddata").absolutePath,
+            modelFile.absolutePath,
+        )
+        assertFalse(com.example.vision.TessDataManager.isRussianModelReady(context))
+
+        modelFile.parentFile?.mkdirs()
+        modelFile.writeBytes(ByteArray(600 * 1024))
+        assertTrue(com.example.vision.TessDataManager.isRussianModelReady(context))
+
+        modelFile.delete()
+    }
 }

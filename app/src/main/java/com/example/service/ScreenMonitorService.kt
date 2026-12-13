@@ -36,6 +36,7 @@ import com.example.data.RuleRepository
 import com.example.model.ClickRule
 import com.example.overlay.OverlayManager
 import com.example.vision.DetectedScreenText
+import com.example.vision.TessDataManager
 import com.example.vision.VisionEngine
 import java.io.File
 import java.io.FileOutputStream
@@ -122,7 +123,10 @@ class ScreenMonitorService : Service() {
     override fun onCreate() {
         super.onCreate()
         ruleRepository = RuleRepository.getInstance(applicationContext)
-        visionEngine = VisionEngine()
+        visionEngine = VisionEngine(dataPath = TessDataManager.getDataPath(applicationContext))
+        serviceScope.launch {
+            TessDataManager.ensureRussianModelReady(applicationContext)
+        }
         createNotificationChannel()
     }
 

@@ -25,7 +25,7 @@
     <string name="monitor_detail_cooldown">«%1$s» • пауза %2$d мс</string>
     <string name="monitor_error_projection_missing">Нет токена захвата экрана MediaProjection</string>
     <string name="monitor_error_foreground_failed">Не удалось запустить foreground-службу</string>
-    <string name="monitor_error_ocr_failed">Ошибка распознавания текста ML Kit</string>
+    <string name="monitor_error_ocr_failed">Ошибка распознавания текста Tesseract OCR</string>
     <string name="monitor_error_gesture_failed">Жест нажатия отклонён системой</string>
 
     <!-- Dashboard Status -->
@@ -144,4 +144,12 @@
     <string name="update_error_no_apk">В релизе не найден APK-файл</string>
     <string name="update_error_download">Ошибка загрузки: %1$s</string>
     <string name="update_install_permission_needed">Разрешите установку из неизвестных источников для VisionClick</string>
+
+    <!-- Offline Tesseract Dictionary -->
+    <string name="tessdata_checking">Проверка русского словаря…</string>
+    <string name="tessdata_downloading">Загрузка русского словаря…</string>
+    <string name="tessdata_downloading_percent">Загрузка русского словаря… %1$d%%</string>
+    <string name="tessdata_ready">Офлайн-словарь OCR (RU) готов</string>
+    <string name="tessdata_error">Ошибка загрузки словаря: %1$s</string>
+    <string name="tessdata_retry">Повторить</string>
 </resources>

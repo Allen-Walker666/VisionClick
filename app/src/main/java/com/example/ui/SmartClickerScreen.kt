@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -52,6 +53,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -92,6 +94,7 @@ import com.example.service.ClickGestureTelemetry
 import com.example.service.MonitorState
 import com.example.service.MonitorStatusInfo
 import com.example.ui.theme.MonoChipTextStyle
+import com.example.vision.TessDataState
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -114,6 +117,7 @@ fun SmartClickerScreen(
     onCheckUpdatesClick: () -> Unit,
     onConfirmUpdateDownload: () -> Unit,
     onDismissUpdateDialog: () -> Unit,
+    onRetryTessDataDownload: () -> Unit,
 ) {
     var editingRule by remember { mutableStateOf<ClickRule?>(null) }
     val bgGlowPrimary = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
@@ -132,7 +136,7 @@ fun SmartClickerScreen(
                 )
             },
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
             BottomLaunchPanelBar(
@@ -156,6 +160,7 @@ fun SmartClickerScreen(
                         uiState = uiState,
                         onTestClick = onTestClick,
                         onCheckUpdatesClick = onCheckUpdatesClick,
+                        onRetryTessDataDownload = onRetryTessDataDownload,
                     )
                 }
 
@@ -234,6 +239,7 @@ private fun HeroStatusHeader(
     uiState: SmartClickerUiState,
     onTestClick: () -> Unit,
     onCheckUpdatesClick: () -> Unit,
+    onRetryTessDataDownload: () -> Unit,
 ) {
     val statusColor by
         animateColorAsState(
@@ -417,10 +423,117 @@ private fun HeroStatusHeader(
                 }
             }
 
+            TessDataStatusStrip(
+                tessDataState = uiState.tessDataState,
+                onRetry = onRetryTessDataDownload,
+            )
+
             MonitorStatusDetailStrip(info = uiState.monitorStatusInfo)
 
             uiState.lastGesture?.let { gesture ->
                 LastGestureTelemetryStrip(gesture = gesture)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TessDataStatusStrip(
+    tessDataState: TessDataState,
+    onRetry: () -> Unit,
+) {
+    val tint =
+        when (tessDataState) {
+            is TessDataState.Ready -> MaterialTheme.colorScheme.primary
+            is TessDataState.Error -> MaterialTheme.colorScheme.error
+            is TessDataState.Checking,
+            is TessDataState.Downloading -> MaterialTheme.colorScheme.secondary
+        }
+
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = tint.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.3f)),
+        modifier = Modifier.fillMaxWidth().testTag("tessdata_status_strip"),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector =
+                        when (tessDataState) {
+                            is TessDataState.Ready -> Icons.Rounded.CheckCircle
+                            is TessDataState.Error -> Icons.Rounded.WarningAmber
+                            else -> Icons.Rounded.Translate
+                        },
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(16.dp),
+                )
+
+                val statusMessage =
+                    when (tessDataState) {
+                        is TessDataState.Checking -> stringResource(R.string.tessdata_checking)
+                        is TessDataState.Downloading ->
+                            if (tessDataState.progressPercent != null) {
+                                stringResource(
+                                    R.string.tessdata_downloading_percent,
+                                    tessDataState.progressPercent,
+                                )
+                            } else {
+                                stringResource(R.string.tessdata_downloading)
+                            }
+                        is TessDataState.Ready -> stringResource(R.string.tessdata_ready)
+                        is TessDataState.Error ->
+                            stringResource(R.string.tessdata_error, tessDataState.message)
+                    }
+
+                Text(
+                    text = statusMessage,
+                    style = MonoChipTextStyle,
+                    color = tint,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+
+                if (tessDataState is TessDataState.Error) {
+                    TextButton(
+                        onClick = onRetry,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("tessdata_retry_button"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.tessdata_retry),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tint,
+                        )
+                    }
+                }
+            }
+
+            if (tessDataState is TessDataState.Downloading) {
+                val progress = tessDataState.progressPercent
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { (progress / 100f).coerceIn(0f, 1f) },
+                        color = tint,
+                        trackColor = tint.copy(alpha = 0.2f),
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        color = tint,
+                        trackColor = tint.copy(alpha = 0.2f),
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                    )
+                }
             }
         }
     }
