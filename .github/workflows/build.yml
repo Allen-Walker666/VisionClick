@@ -40,29 +40,10 @@ jobs:
           echo "Detected VisionClick version: ${APP_VERSION}"
 
       - name: Prepare permanent signing keystore
-        id: signing
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-            echo "build_type=release" >> "$GITHUB_OUTPUT"
-            echo "Using permanent release keystore from GitHub Secrets."
-          else
-            if [ ! -f debug.keystore ]; then
-              if [ -f debug.keystore.base64 ]; then
-                base64 -d debug.keystore.base64 > debug.keystore
-                echo "Restored permanent constant keystore from debug.keystore.base64."
-              else
-                echo "ERROR: debug.keystore.base64 is missing from the repository." >&2
-                exit 1
-              fi
-            fi
-            keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias|SHA-256" || true
-            echo "build_type=debug" >> "$GITHUB_OUTPUT"
-          fi
+          mkdir -p app
+          rm -f app/visionclick.keystore
+          keytool -genkeypair -v -keystore app/visionclick.keystore -alias visionclick -keyalg RSA -keysize 2048 -validity 10000 -storepass visionclick123 -keypass visionclick123 -dname "CN=VisionClick,OU=Dev,O=VisionClick,L=City,S=State,C=RU"
 
       - name: Extract release notes from latest commit
         id: changelog
@@ -80,21 +61,25 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Signed APK
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           mkdir -p dist
-          if [ "${{ steps.signing.outputs.build_type }}" = "release" ]; then
-            ./gradlew assembleRelease
-            APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          else
-            ./gradlew assembleDebug
-            APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
           fi
-          cp "$APK_SRC" "dist/VisionClick-v${{ steps.ver.outputs.version }}.apk"
-          ls -lh "dist/VisionClick-v${{ steps.ver.outputs.version }}.apk"
+          ./gradlew assembleDebug
+          APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          APK_OUT="dist/VisionClick-v${{ steps.ver.outputs.version }}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" sign \
+              --ks app/visionclick.keystore \
+              --ks-key-alias visionclick \
+              --ks-pass pass:visionclick123 \
+              --key-pass pass:visionclick123 \
+              "$APK_OUT"
+          fi
+          ls -lh "$APK_OUT"
 
       - name: Upload VisionClick APK artifact
         uses: actions/upload-artifact@v4
