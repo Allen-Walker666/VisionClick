@@ -742,7 +742,7 @@ class ScreenMonitorService : Service() {
      * - Displays live phase & waiting timer on the floating panel and logs every stage to [VlmLogger].
      */
     private suspend fun runVlmScanTick(vlmConfig: VlmConfig) {
-        if (vlmConfig.apiKey.isBlank()) {
+        if (!vlmConfig.hasApiKey) {
             vlmTriggerTracker.reset()
             publishState(
                 state = MonitorState.ERROR,
@@ -860,10 +860,15 @@ class ScreenMonitorService : Service() {
             }
 
         val completedAt = System.currentTimeMillis()
+        val wasArrowTrigger = decision == VlmTriggerDecision.SEND_INSTANT_ARROWS
 
         when (response) {
             is VlmResponse.Click -> {
-                vlmTriggerTracker.markRequestCompleted(completedAt)
+                vlmTriggerTracker.markRequestCompleted(
+                    nowMs = completedAt,
+                    wasWaitResponse = false,
+                    wasArrowTrigger = wasArrowTrigger,
+                )
                 val realX = (response.normX.coerceIn(0, 1000) / 1000f) * realScreenWidth.coerceAtLeast(1)
                 val realY = (response.normY.coerceIn(0, 1000) / 1000f) * realScreenHeight.coerceAtLeast(1)
                 val vlmLabel = getString(R.string.vlm_status_click_reason, response.reason)
@@ -951,7 +956,11 @@ class ScreenMonitorService : Service() {
                 delay(VLM_POLL_INTERVAL_MS)
             }
             is VlmResponse.Wait -> {
-                vlmTriggerTracker.markRequestCompleted(completedAt, wasWaitResponse = true)
+                vlmTriggerTracker.markRequestCompleted(
+                    nowMs = completedAt,
+                    wasWaitResponse = true,
+                    wasArrowTrigger = wasArrowTrigger,
+                )
                 val waitLabel = getString(R.string.vlm_status_wait_reason, response.reason)
                 lastVlmStatusHint = waitLabel
                 publishState(
@@ -963,10 +972,14 @@ class ScreenMonitorService : Service() {
                 delay(VLM_POLL_INTERVAL_MS)
             }
             is VlmResponse.Error -> {
-                vlmTriggerTracker.markRequestCompleted(completedAt)
+                vlmTriggerTracker.markRequestCompleted(
+                    nowMs = completedAt,
+                    wasWaitResponse = false,
+                    wasArrowTrigger = wasArrowTrigger,
+                )
                 if (response.code == VlmClient.HTTP_TOO_MANY_REQUESTS) {
                     vlmRateLimitUntilMs = completedAt + VLM_RATE_LIMIT_PAUSE_MS
-                    VlmLogger.warn("WARN: пауза 4.0с из-за лимита API (429)")
+                    VlmLogger.warn("WARN: пауза 15.0с из-за лимита API (429)")
                     val rateLimitText = getString(R.string.vlm_status_rate_limit)
                     lastVlmStatusHint = rateLimitText
                     publishState(
@@ -1563,7 +1576,7 @@ class ScreenMonitorService : Service() {
         private const val GATE_CONFIRM_INTERVAL_MS = 120L
         private const val SCAN_LOOP_INTERVAL_MS = 200L
         private const val VLM_POLL_INTERVAL_MS = 300L
-        private const val VLM_RATE_LIMIT_PAUSE_MS = 4_000L
+        private const val VLM_RATE_LIMIT_PAUSE_MS = 15_000L
         private const val UNSTABLE_LOG_THROTTLE_MS = 2_000L
         private const val LIVE_TIMER_INITIAL_DELAY_MS = 500L
         private const val LIVE_TIMER_TICK_MS = 250L

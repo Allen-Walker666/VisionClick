@@ -33,10 +33,17 @@ data class VlmConfig(
     val effectiveSystemPrompt: String
         get() = systemPrompt.trim().ifBlank { DEFAULT_SYSTEM_PROMPT }
 
+    val apiKeys: List<String>
+        get() = parseApiKeys(apiKey)
+
+    val hasApiKey: Boolean
+        get() = apiKeys.isNotEmpty()
+
     companion object {
         const val PROVIDER_GEMINI = "GEMINI"
         const val PROVIDER_OPENAI_COMPATIBLE = "OPENAI_COMPATIBLE"
 
+        const val MODEL_GEMINI_FLASH_LATEST = "gemini-flash-latest"
         const val MODEL_GEMINI_4_HYDROGEN = "gemini-4-hydrogen"
         const val MODEL_GEMINI_4_NEON = "gemini-4-neon"
         const val MODEL_GEMINI_35_FLASH_LITE = "gemini-3.5-flash-lite"
@@ -46,8 +53,8 @@ data class VlmConfig(
 
         val MODEL_PRESETS: List<String> =
             listOf(
+                MODEL_GEMINI_FLASH_LATEST,
                 MODEL_GEMINI_4_HYDROGEN,
-                MODEL_GEMINI_4_NEON,
                 MODEL_GEMINI_35_FLASH_LITE,
                 MODEL_QWEN_25_VL_72B,
             )
@@ -66,6 +73,11 @@ data class VlmConfig(
             3. АКТИВНЫЙ БОЙ: Если идёт бой с монстрами и врат/кнопок завершения нет (has_gate_arrows = false) — верни action = WAIT. Не нажимай на навыки внизу, чат или кнопку паузы.
             4. ЗАПРЕТ: Никогда не нажимай на плавающую панель VisionClick в верхней части экрана.
             """.trimIndent()
+
+        fun parseApiKeys(raw: String): List<String> =
+            raw.split(',', '\n', '\r')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
 
         fun defaultEndpointForProvider(provider: String): String =
             if (provider.equals(PROVIDER_OPENAI_COMPATIBLE, ignoreCase = true)) {

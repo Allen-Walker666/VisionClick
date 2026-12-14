@@ -276,13 +276,22 @@ fun VlmSettingsCard(
                         }
                     }
 
-                    // Masked API Key field
+                    // Masked multi-key API Key field (up to 3 lines, comma or newline separated)
                     OutlinedTextField(
                         value = vlmConfig.apiKey,
                         onValueChange = onApiKeyChange,
                         label = { Text(stringResource(R.string.vlm_api_key_label)) },
                         placeholder = { Text(stringResource(R.string.vlm_api_key_placeholder)) },
-                        singleLine = true,
+                        supportingText = {
+                            Text(
+                                text = stringResource(R.string.vlm_api_key_supporting_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                        singleLine = false,
+                        minLines = 1,
+                        maxLines = 3,
                         visualTransformation =
                             if (apiKeyVisible) {
                                 VisualTransformation.None

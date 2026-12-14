@@ -26,7 +26,7 @@ import org.robolectric.annotation.Config
 class VlmSystemTest {
 
     @Test
-    fun `vlmConfigRepository persists defaults provider switching presets and prompt reset`() {
+    fun `vlmConfigRepository persists defaults presets multi-key parsing and prompt reset`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = VlmConfigRepository.getInstance(context)
 
@@ -34,7 +34,7 @@ class VlmSystemTest {
         repo.setProvider(VlmConfig.PROVIDER_GEMINI)
         repo.setCustomEndpoint(VlmConfig.DEFAULT_GEMINI_ENDPOINT)
         repo.setModelName(VlmConfig.DEFAULT_MODEL_NAME)
-        repo.setApiKey("")
+        repo.setApiKey("  keyA , keyB \n keyC \r\n , ")
         repo.resetSystemPrompt()
 
         val initial = repo.getConfig()
@@ -42,10 +42,16 @@ class VlmSystemTest {
         assertEquals(VlmConfig.PROVIDER_GEMINI, initial.provider)
         assertEquals(VlmConfig.MODEL_GEMINI_4_HYDROGEN, initial.modelName)
         assertEquals(VlmConfig.DEFAULT_GEMINI_ENDPOINT, initial.customEndpoint)
+        assertTrue(initial.hasApiKey)
+        assertEquals(listOf("keyA", "keyB", "keyC"), initial.apiKeys)
         assertTrue(initial.systemPrompt.contains("has_gate_arrows"))
+        assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_FLASH_LATEST))
         assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_4_HYDROGEN))
-        assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_4_NEON))
         assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_35_FLASH_LITE))
+
+        repo.setApiKey(" , \n  ")
+        assertFalse(repo.getConfig().hasApiKey)
+        assertTrue(repo.getConfig().apiKeys.isEmpty())
 
         repo.selectModelPreset(VlmConfig.MODEL_QWEN_25_VL_72B)
         val openRouterCfg = repo.getConfig()
@@ -53,10 +59,10 @@ class VlmSystemTest {
         assertEquals(VlmConfig.MODEL_QWEN_25_VL_72B, openRouterCfg.modelName)
         assertEquals(VlmConfig.DEFAULT_OPENAI_ENDPOINT, openRouterCfg.customEndpoint)
 
-        repo.selectModelPreset(VlmConfig.MODEL_GEMINI_4_NEON)
+        repo.selectModelPreset(VlmConfig.MODEL_GEMINI_FLASH_LATEST)
         val geminiCfg = repo.getConfig()
         assertEquals(VlmConfig.PROVIDER_GEMINI, geminiCfg.provider)
-        assertEquals(VlmConfig.MODEL_GEMINI_4_NEON, geminiCfg.modelName)
+        assertEquals(VlmConfig.MODEL_GEMINI_FLASH_LATEST, geminiCfg.modelName)
         assertEquals(VlmConfig.DEFAULT_GEMINI_ENDPOINT, geminiCfg.customEndpoint)
 
         repo.setSystemPrompt("Кастомный промт")
@@ -70,11 +76,11 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient scales to 640px quality 75 uses fast timeouts and disables thinking except lite and pro`() {
+    fun `vlmClient scales to 640px quality 75 uses VPN timeouts and disables thinking except lite and pro`() {
         assertEquals(640, VlmClient.TARGET_IMAGE_WIDTH_PX)
         assertEquals(75, VlmClient.JPEG_QUALITY)
-        assertEquals(4_000, VlmClient.CONNECT_TIMEOUT_MS)
-        assertEquals(5_500, VlmClient.READ_TIMEOUT_MS)
+        assertEquals(5_000, VlmClient.CONNECT_TIMEOUT_MS)
+        assertEquals(8_500, VlmClient.READ_TIMEOUT_MS)
 
         val src = Bitmap.createBitmap(1080, 2160, Bitmap.Config.ARGB_8888)
         src.eraseColor(Color.rgb(40, 80, 120))
@@ -92,7 +98,7 @@ class VlmSystemTest {
         // Regular Flash model: MUST include thinkingConfig.thinkingBudget = 0
         val flashPayload =
             VlmClient.buildGeminiRequestPayload(
-                modelName = "gemini-2.5-flash",
+                modelName = "gemini-flash-latest",
                 systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
                 base64Jpeg = base64,
                 userText = "Analyze",
@@ -211,24 +217,28 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient selects single fallback model on 429 503 400 and timeout`() {
-        assertTrue(VlmClient.isFallbackError(429))
+    fun `vlmClient rotates API keys on HTTP 429 without model fallback and falls back only on 503 or timeout`() {
+        VlmLogger.clear()
+        VlmClient.resetActiveKeyIndexForTesting()
+
+        // Fallback errors: ONLY 503 and timeout (NOT 429, NOT 400)
         assertTrue(VlmClient.isFallbackError(503))
-        assertTrue(VlmClient.isFallbackError(400))
         assertTrue(VlmClient.isFallbackError(VlmClient.ERROR_CODE_TIMEOUT))
+        assertFalse(VlmClient.isFallbackError(429))
+        assertFalse(VlmClient.isFallbackError(400))
         assertFalse(VlmClient.isFallbackError(401))
-        assertFalse(VlmClient.isFallbackError(404))
 
         val hydrogenCfg =
             VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-hydrogen")
-        assertEquals("gemini-3.5-flash-lite", VlmClient.fallbackModelFor(hydrogenCfg))
+        assertEquals("gemini-flash-latest", VlmClient.fallbackModelFor(hydrogenCfg))
 
-        val neonCfg = VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-neon")
-        assertEquals("gemini-3.5-flash-lite", VlmClient.fallbackModelFor(neonCfg))
+        val flashLatestCfg =
+            VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-flash-latest")
+        assertEquals("gemini-3.5-flash-lite", VlmClient.fallbackModelFor(flashLatestCfg))
 
         val liteCfg =
             VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-3.5-flash-lite")
-        assertEquals("gemini-3.5-flash", VlmClient.fallbackModelFor(liteCfg))
+        assertEquals("gemini-flash-latest", VlmClient.fallbackModelFor(liteCfg))
 
         val openRouter =
             VlmConfig(
@@ -236,6 +246,68 @@ class VlmSystemTest {
                 modelName = VlmConfig.MODEL_QWEN_25_VL_72B,
             )
         assertNull(VlmClient.fallbackModelFor(openRouter))
+
+        // 1) Multi-key pool on HTTP 429: switches key #1 -> #2 without changing model, remembers key #2
+        val attempts = mutableListOf<Pair<String, String>>()
+        val rotatedResult =
+            VlmClient.executeWithKeyRotationAndFallback(
+                config = hydrogenCfg,
+                keys = listOf("key1", "key2", "key3"),
+            ) { cfg, key ->
+                attempts.add(cfg.effectiveModelName to key)
+                if (key == "key1") {
+                    VlmResponse.Error(429, "Quota exceeded")
+                } else {
+                    VlmResponse.Wait("OK on $key")
+                }
+            }
+        assertTrue(rotatedResult is VlmResponse.Wait)
+        assertEquals(
+            listOf("gemini-4-hydrogen" to "key1", "gemini-4-hydrogen" to "key2"),
+            attempts,
+        )
+        assertTrue(
+            VlmLogger.exportAsText()
+                .contains("WARN: ключ #1 исчерпан (429), переключение на ключ #2")
+        )
+        assertEquals(1, VlmClient.resolveActiveKeyIndex(3))
+
+        // 2) Single key on HTTP 429: returns 429 immediately with NO fallback attempt
+        VlmClient.resetActiveKeyIndexForTesting()
+        val singleKeyAttempts = mutableListOf<Pair<String, String>>()
+        val single429 =
+            VlmClient.executeWithKeyRotationAndFallback(
+                config = hydrogenCfg,
+                keys = listOf("onlyKey"),
+            ) { cfg, key ->
+                singleKeyAttempts.add(cfg.effectiveModelName to key)
+                VlmResponse.Error(429, "Quota exceeded")
+            }
+        assertTrue(single429 is VlmResponse.Error && single429.code == 429)
+        assertEquals(listOf("gemini-4-hydrogen" to "onlyKey"), singleKeyAttempts)
+
+        // 3) HTTP 503: keeps same key and performs single model fallback to gemini-flash-latest
+        VlmLogger.clear()
+        val fallbackAttempts = mutableListOf<Pair<String, String>>()
+        val fallbackResult =
+            VlmClient.executeWithKeyRotationAndFallback(
+                config = hydrogenCfg,
+                keys = listOf("keyA", "keyB"),
+            ) { cfg, key ->
+                fallbackAttempts.add(cfg.effectiveModelName to key)
+                if (cfg.effectiveModelName == "gemini-4-hydrogen") {
+                    VlmResponse.Error(503, "Overloaded")
+                } else {
+                    VlmResponse.Click(300, 440, "Перламутровые > Золотые")
+                }
+            }
+        assertTrue(fallbackResult is VlmResponse.Click)
+        assertEquals(
+            listOf("gemini-4-hydrogen" to "keyA", "gemini-flash-latest" to "keyA"),
+            fallbackAttempts,
+        )
+        assertTrue(VlmLogger.exportAsText().contains("WARN: резервный переход -> gemini-flash-latest"))
+        assertEquals(0, VlmClient.resolveActiveKeyIndex(2))
     }
 
     @Test
@@ -273,8 +345,9 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmTriggerTracker uses 6 percent stability threshold and retries static WAIT in 2500ms`() {
+    fun `vlmTriggerTracker enforces 8000ms background combat interval with 6 percent stability threshold`() {
         assertEquals(0.060f, VlmTriggerTracker.STABLE_DIFF_THRESHOLD, 0.0001f)
+        assertEquals(8_000L, VlmTriggerTracker.MIN_REQUEST_INTERVAL_MS)
         val tracker = VlmTriggerTracker()
 
         // Active combat frames (>= 6.0%) never trigger requests
@@ -284,20 +357,15 @@ class VlmSystemTest {
         assertEquals(VlmTriggerDecision.WAIT_STABILIZING, tracker.evaluateDiff(0.045f, 1_300L))
         assertEquals(VlmTriggerDecision.SEND_STABILIZED, tracker.evaluateDiff(0.045f, 1_600L))
 
-        // After a CLICK response, static screen waits full 5000 ms safety retry
-        tracker.markRequestCompleted(2_000L, wasWaitResponse = false)
-        assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 4_600L))
-        assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 6_800L))
-        assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 7_100L))
-
-        // After a WAIT response on a static screen, re-check triggers in just 2500 ms
-        tracker.markRequestCompleted(7_200L, wasWaitResponse = true)
+        // After a background request, next non-arrow frame must wait full 8000 ms!
+        tracker.markRequestCompleted(2_000L, wasWaitResponse = true, wasArrowTrigger = false)
+        assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 5_600L))
         assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 9_500L))
-        assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 9_750L))
+        assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 10_100L))
     }
 
     @Test
-    fun `vlmTriggerTracker detects two yellow gate arrows instantly and ignores chat band changes`() {
+    fun `vlmTriggerTracker fires yellow gate arrows immediately even during 8000ms background cooldown`() {
         // 1) Chat-band exclusion: changing Y 53%..61% from black to white yields 0% diff!
         val base = createFilledBitmap(200, 400, Color.BLACK)
         val chatChanged = createFilledBitmap(200, 400, Color.BLACK)
@@ -328,7 +396,7 @@ class VlmSystemTest {
         }
         assertFalse(VlmTriggerTracker.detectYellowGateArrows(leftOnlyArrows))
 
-        // 4) Yellow gate arrows ▼ on BOTH left and right halves trigger instant dispatch on frame 1!
+        // 4) Yellow gate arrows ▼ on BOTH halves fire IMMEDIATELY even 300ms after a background request!
         val bothArrows = leftOnlyArrows.copy(Bitmap.Config.ARGB_8888, true)
         for (y in 130 until 140) {
             for (x in 135 until 145) { // 100 yellow px in right half (X 67.5%..72.5%, Y 32.5%..35%)
@@ -338,7 +406,8 @@ class VlmSystemTest {
         assertTrue(VlmTriggerTracker.detectYellowGateArrows(bothArrows))
 
         val tracker = VlmTriggerTracker()
-        val (decision, diff) = tracker.evaluateBitmap(bothArrows, 10_000L)
+        tracker.markRequestCompleted(nowMs = 10_000L, wasWaitResponse = true, wasArrowTrigger = false)
+        val (decision, diff) = tracker.evaluateBitmap(bothArrows, 10_300L)
         assertEquals(VlmTriggerDecision.SEND_INSTANT_ARROWS, decision)
         assertEquals(0f, diff, 0.0001f)
 

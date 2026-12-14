@@ -37,17 +37,21 @@ class VlmTriggerTracker(
     private val minRequestIntervalMs: Long = MIN_REQUEST_INTERVAL_MS,
     private val safetyRetryIntervalMs: Long = STATIC_SAFETY_RETRY_MS,
     private val waitStaticRetryIntervalMs: Long = WAIT_STATIC_RETRY_MS,
+    private val arrowRetriggerCooldownMs: Long = ARROW_RETRIGGER_COOLDOWN_MS,
 ) {
     private var previousGrid: IntArray? = null
     private var consecutiveStableChecks: Int = 0
     private var lastRequestAtMs: Long = 0L
     private var lastActionAtMs: Long = 0L
+    private var lastArrowRequestAtMs: Long = 0L
+    private var arrowsPreviouslyVisible: Boolean = false
     private var screenChangedSinceLastRequest: Boolean = true
     private var lastResultWasWait: Boolean = false
 
     fun reset() {
         previousGrid = null
         consecutiveStableChecks = 0
+        arrowsPreviouslyVisible = false
         screenChangedSinceLastRequest = true
         lastResultWasWait = false
     }
@@ -56,25 +60,30 @@ class VlmTriggerTracker(
      * Evaluates a newly captured [bitmap] at timestamp [nowMs]:
      * 1) Checks the central gate-arrow band (Y 28%..42%, X 15%..85%) for >= 25 bright yellow ▼
      *    pixels on both left and right halves -> returns [VlmTriggerDecision.SEND_INSTANT_ARROWS]
-     *    immediately (skipping 2-frame stabilization wait).
+     *    immediately without waiting for the 8000 ms background combat interval or 2-frame
+     *    stabilization.
      * 2) Otherwise evaluates stability over the 32x64 grid excluding the chat band (Y 53%..61%)
-     *    using a 6.0% difference threshold.
+     *    using a 6.0% difference threshold and an 8000 ms minimum background interval to preserve
+     *    free API quota during combat.
      */
     fun evaluateBitmap(bitmap: Bitmap, nowMs: Long): Pair<VlmTriggerDecision, Float> {
         val currentGrid = sampleFrameGrid(bitmap)
         val prev = previousGrid
         previousGrid = currentGrid
 
-        val elapsedSinceRequest =
-            if (lastRequestAtMs == 0L) Long.MAX_VALUE else (nowMs - lastRequestAtMs)
-
         if (detectYellowGateArrows(bitmap)) {
-            return if (elapsedSinceRequest >= minRequestIntervalMs) {
+            val isFreshArrowAppearance = !arrowsPreviouslyVisible
+            arrowsPreviouslyVisible = true
+            val elapsedSinceArrowRequest =
+                if (lastArrowRequestAtMs == 0L) Long.MAX_VALUE else (nowMs - lastArrowRequestAtMs)
+            return if (isFreshArrowAppearance || elapsedSinceArrowRequest >= arrowRetriggerCooldownMs) {
                 VlmTriggerDecision.SEND_INSTANT_ARROWS to 0f
             } else {
                 VlmTriggerDecision.WAIT_COOLDOWN to 0f
             }
         }
+
+        arrowsPreviouslyVisible = false
 
         if (prev == null || prev.size != currentGrid.size) {
             consecutiveStableChecks = 0
@@ -119,9 +128,16 @@ class VlmTriggerTracker(
         return VlmTriggerDecision.WAIT_COOLDOWN
     }
 
-    fun markRequestCompleted(nowMs: Long, wasWaitResponse: Boolean = false) {
+    fun markRequestCompleted(
+        nowMs: Long,
+        wasWaitResponse: Boolean = false,
+        wasArrowTrigger: Boolean = false,
+    ) {
         lastRequestAtMs = nowMs
         lastActionAtMs = nowMs
+        if (wasArrowTrigger) {
+            lastArrowRequestAtMs = nowMs
+        }
         screenChangedSinceLastRequest = false
         lastResultWasWait = wasWaitResponse
     }
@@ -131,9 +147,10 @@ class VlmTriggerTracker(
         const val GRID_ROWS = 64
         const val STABLE_DIFF_THRESHOLD = 0.060f
         const val REQUIRED_STABLE_CHECKS = 2
-        const val MIN_REQUEST_INTERVAL_MS = 2_500L
-        const val WAIT_STATIC_RETRY_MS = 2_500L
-        const val STATIC_SAFETY_RETRY_MS = 5_000L
+        const val MIN_REQUEST_INTERVAL_MS = 8_000L
+        const val WAIT_STATIC_RETRY_MS = 8_000L
+        const val STATIC_SAFETY_RETRY_MS = 8_000L
+        const val ARROW_RETRIGGER_COOLDOWN_MS = 2_000L
 
         // Excluded chat banner vertical range (Y 53%..61%)
         const val CHAT_BAND_TOP_FRACTION = 0.53f

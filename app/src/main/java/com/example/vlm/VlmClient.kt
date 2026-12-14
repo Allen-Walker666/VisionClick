@@ -62,19 +62,22 @@ object VlmClient {
     private const val TAG = "VlmClient"
     const val TARGET_IMAGE_WIDTH_PX = 640
     const val JPEG_QUALITY = 75
-    const val CONNECT_TIMEOUT_MS = 4_000
-    const val READ_TIMEOUT_MS = 5_500
+    const val CONNECT_TIMEOUT_MS = 5_000
+    const val READ_TIMEOUT_MS = 8_500
     const val HTTP_BAD_REQUEST = 400
     const val HTTP_TOO_MANY_REQUESTS = 429
     const val HTTP_SERVICE_UNAVAILABLE = 503
     const val ERROR_CODE_TIMEOUT = -10
-    const val FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_35_FLASH_LITE
-    const val FALLBACK_FOR_LITE_MODEL_NAME = "gemini-3.5-flash"
+    const val FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_FLASH_LATEST
+    const val FALLBACK_ALTERNATE_MODEL_NAME = VlmConfig.MODEL_GEMINI_35_FLASH_LITE
     private const val MAX_REASON_LENGTH = 40
     private const val MAX_ERROR_BODY_LOG_CHARS = 120
     private const val DEFAULT_LEFT_GATE_NORM_X = 295
     private const val DEFAULT_RIGHT_GATE_NORM_X = 705
     private const val DEFAULT_GATE_NORM_Y = 435
+
+    private val keyRotationLock = Any()
+    private var activeApiKeyIndex: Int = 0
 
     private val GATE_ENUM_VALUES = listOf("DIAMOND", "ORANGE", "GOLD", "PURPLE", "NONE")
 
@@ -92,8 +95,10 @@ object VlmClient {
      * to JPEG (quality 75) in Base64, logs per-phase timings to [VlmLogger], and queries the
      * configured VLM endpoint on [Dispatchers.IO].
      *
-     * On HTTP 429, 503, 400, or [SocketTimeoutException], performs one automatic fallback retry
-     * to `gemini-3.5-flash-lite` (or `gemini-3.5-flash` if the primary model was a `-lite` model).
+     * - On HTTP 429: never switches models on the same key; rotates circularly to the next key
+     *   in the pool (if multiple keys are configured) or returns 429 so the service pauses 15s.
+     * - On HTTP 503 or [SocketTimeoutException]: performs one automatic fallback retry to
+     *   `gemini-flash-latest` (or `gemini-3.5-flash-lite` if primary is already `gemini-flash-latest`).
      */
     suspend fun analyzeScreen(
         bitmap: Bitmap,
@@ -101,8 +106,8 @@ object VlmClient {
         onPhaseUpdate: ((String) -> Unit)? = null,
     ): VlmResponse =
         withContext(Dispatchers.IO) {
-            val apiKey = config.apiKey.trim()
-            if (apiKey.isEmpty()) {
+            val apiKeys = config.apiKeys
+            if (apiKeys.isEmpty()) {
                 return@withContext VlmResponse.Error(code = 0, message = "Укажите API-ключ")
             }
 
@@ -122,48 +127,35 @@ object VlmClient {
             val sizeKb = ((encoded.byteCount + 512) / 1024).coerceAtLeast(1)
             VlmLogger.info("PREP: сжато до ${TARGET_IMAGE_WIDTH_PX}px за ${prepMs}мс, вес $sizeKb КБ")
 
-            val primaryResponse =
+            executeWithKeyRotationAndFallback(
+                config = config,
+                keys = apiKeys,
+            ) { attemptConfig, activeKey ->
                 executeAnalyzeAttempt(
-                    config = config,
-                    apiKey = apiKey,
+                    config = attemptConfig,
+                    apiKey = activeKey,
                     base64Jpeg = encoded.base64,
                     onPhaseUpdate = onPhaseUpdate,
                 )
-
-            if (
-                primaryResponse is VlmResponse.Error &&
-                    isFallbackError(primaryResponse.code)
-            ) {
-                val fallbackModel = fallbackModelFor(config)
-                if (fallbackModel != null) {
-                    VlmLogger.warn("WARN: резервный переход -> $fallbackModel")
-                    val fallbackConfig = config.copy(modelName = fallbackModel)
-                    return@withContext executeAnalyzeAttempt(
-                        config = fallbackConfig,
-                        apiKey = apiKey,
-                        base64Jpeg = encoded.base64,
-                        onPhaseUpdate = onPhaseUpdate,
-                    )
-                }
             }
-            primaryResponse
         }
 
     /**
-     * Fetches available Gemini models supporting `generateContent` for the provided [apiKey]
+     * Fetches available Gemini models supporting `generateContent` for the active key in [apiKey]
      * from `https://generativelanguage.googleapis.com/v1beta/models?key={apiKey}`.
      */
     suspend fun fetchAvailableGeminiModels(apiKey: String): VlmModelsFetchResult =
         withContext(Dispatchers.IO) {
-            val trimmedKey = apiKey.trim()
-            if (trimmedKey.isEmpty()) {
+            val keys = VlmConfig.parseApiKeys(apiKey)
+            if (keys.isEmpty()) {
                 return@withContext VlmModelsFetchResult.Failure(
                     code = 0,
                     message = "Сначала укажите API-ключ",
                 )
             }
 
-            val encodedKey = URLEncoder.encode(trimmedKey, Charsets.UTF_8.name())
+            val activeKey = keys[resolveActiveKeyIndex(keys.size)]
+            val encodedKey = URLEncoder.encode(activeKey, Charsets.UTF_8.name())
             val url = "${VlmConfig.DEFAULT_GEMINI_ENDPOINT}?key=$encodedKey"
             val httpResult = executeGetJson(url)
             if (!httpResult.isSuccess) {
@@ -183,17 +175,18 @@ object VlmClient {
      */
     suspend fun testConnection(config: VlmConfig): VlmTestResult =
         withContext(Dispatchers.IO) {
-            val apiKey = config.apiKey.trim()
-            if (apiKey.isEmpty()) {
+            val keys = config.apiKeys
+            if (keys.isEmpty()) {
                 return@withContext VlmTestResult.Failure(code = 0, message = "Сначала укажите API-ключ")
             }
 
+            val activeKey = keys[resolveActiveKeyIndex(keys.size)]
             val requestSpec =
                 try {
                     if (config.isGemini) {
-                        buildGeminiPingRequest(config, apiKey)
+                        buildGeminiPingRequest(config, activeKey)
                     } else {
-                        buildOpenAiPingRequest(config, apiKey)
+                        buildOpenAiPingRequest(config, activeKey)
                     }
                 } catch (ex: Exception) {
                     return@withContext VlmTestResult.Failure(
@@ -236,24 +229,98 @@ object VlmClient {
         }
     }
 
+    internal fun resolveActiveKeyIndex(keyCount: Int): Int {
+        if (keyCount <= 1) return 0
+        synchronized(keyRotationLock) {
+            val normalized = ((activeApiKeyIndex % keyCount) + keyCount) % keyCount
+            activeApiKeyIndex = normalized
+            return normalized
+        }
+    }
+
+    internal fun rotateToNextKey(keyCount: Int): Pair<Int, Int> {
+        if (keyCount <= 1) return 0 to 0
+        synchronized(keyRotationLock) {
+            val oldIndex = ((activeApiKeyIndex % keyCount) + keyCount) % keyCount
+            val newIndex = (oldIndex + 1) % keyCount
+            activeApiKeyIndex = newIndex
+            return oldIndex to newIndex
+        }
+    }
+
+    internal fun resetActiveKeyIndexForTesting() {
+        synchronized(keyRotationLock) {
+            activeApiKeyIndex = 0
+        }
+    }
+
+    /**
+     * Runs an analyze request with circular API-key rotation on HTTP 429 (without burning fallback
+     * models on an exhausted key) and single-retry model fallback strictly on HTTP 503 or timeout.
+     */
+    internal fun executeWithKeyRotationAndFallback(
+        config: VlmConfig,
+        keys: List<String>,
+        attemptExecutor: (VlmConfig, String) -> VlmResponse,
+    ): VlmResponse {
+        if (keys.isEmpty()) {
+            return VlmResponse.Error(code = 0, message = "Укажите API-ключ")
+        }
+
+        var lastResponse: VlmResponse = VlmResponse.Error(code = 0, message = "Укажите API-ключ")
+        for (attempt in keys.indices) {
+            val keyIndex = resolveActiveKeyIndex(keys.size)
+            val activeKey = keys[keyIndex]
+            val primaryResponse = attemptExecutor(config, activeKey)
+            lastResponse = primaryResponse
+
+            if (primaryResponse is VlmResponse.Error) {
+                if (primaryResponse.code == HTTP_TOO_MANY_REQUESTS) {
+                    // Never switch models on the same exhausted key.
+                    if (keys.size > 1 && attempt < keys.size - 1) {
+                        val (oldIdx, newIdx) = rotateToNextKey(keys.size)
+                        VlmLogger.warn(
+                            "WARN: ключ #${oldIdx + 1} исчерпан (429), переключение на ключ #${newIdx + 1}"
+                        )
+                        continue
+                    }
+                    return primaryResponse
+                }
+
+                if (isFallbackError(primaryResponse.code)) {
+                    val fallbackModel = fallbackModelFor(config)
+                    if (fallbackModel != null) {
+                        VlmLogger.warn("WARN: резервный переход -> $fallbackModel")
+                        val fallbackConfig = config.copy(modelName = fallbackModel)
+                        return attemptExecutor(fallbackConfig, activeKey)
+                    }
+                }
+            }
+            return primaryResponse
+        }
+        return lastResponse
+    }
+
+    /**
+     * Automatic model fallback is triggered ONLY on HTTP 503 (server overload) or
+     * [SocketTimeoutException] ([ERROR_CODE_TIMEOUT]). HTTP 429 is handled exclusively via key
+     * rotation or service rate-limit cooldown.
+     */
     internal fun isFallbackError(errorCode: Int): Boolean =
-        errorCode == HTTP_TOO_MANY_REQUESTS ||
-            errorCode == HTTP_SERVICE_UNAVAILABLE ||
-            errorCode == HTTP_BAD_REQUEST ||
-            errorCode == ERROR_CODE_TIMEOUT
+        errorCode == HTTP_SERVICE_UNAVAILABLE || errorCode == ERROR_CODE_TIMEOUT
 
     /**
      * Returns the single automatic fallback Gemini model for [config]:
-     * - `gemini-3.5-flash` when the primary model contains `"lite"`
-     * - `gemini-3.5-flash-lite` for all other Gemini models
+     * - `gemini-3.5-flash-lite` when the primary model is already `gemini-flash-latest`
+     * - `gemini-flash-latest` for all other Gemini models
      * - `null` for non-Gemini providers
      */
     internal fun fallbackModelFor(config: VlmConfig): String? {
         if (!config.isGemini) return null
         val normalizedPrimary = config.effectiveModelName.removePrefix("models/")
         val target =
-            if (normalizedPrimary.contains("lite", ignoreCase = true)) {
-                FALLBACK_FOR_LITE_MODEL_NAME
+            if (normalizedPrimary.equals(FALLBACK_MODEL_NAME, ignoreCase = true)) {
+                FALLBACK_ALTERNATE_MODEL_NAME
             } else {
                 FALLBACK_MODEL_NAME
             }
