@@ -324,6 +324,43 @@ class GateDetectorTest {
     }
 
     @Test
+    fun `analyzeGates ignores bright sunset and pillar corners outside inscribed ellipse`() {
+        val width = 400
+        val height = 400
+        val config = GateConfig()
+
+        // Case 1: Bright neon orange sunset/pillars ONLY in the 4 rectangular corners outside
+        // the inscribed ellipse (dark center) -> must NOT falsely detect gates!
+        val cornerOnlyBitmap = createFilledBitmap(width, height, Color.rgb(18, 22, 28))
+        val sunsetOrange = Color.HSVToColor(floatArrayOf(20f, 0.95f, 0.95f))
+        fillOutsideInscribedEllipse(cornerOnlyBitmap, config.leftGateRect, sunsetOrange)
+        fillOutsideInscribedEllipse(cornerOnlyBitmap, config.rightGateRect, sunsetOrange)
+
+        val cornerOnlyResult = GateDetector.analyzeGates(cornerOnlyBitmap, config)
+        cornerOnlyBitmap.recycle()
+        assertNull(cornerOnlyResult)
+
+        // Case 2: Bright sunset corners outside the ellipse PLUS real Purple (left) & Gold (right)
+        // rings inside -> corners must NOT skew Purple into Orange and must NOT reject the gates!
+        val ringedBitmap = createFilledBitmap(width, height, Color.rgb(18, 22, 28))
+        fillOutsideInscribedEllipse(ringedBitmap, config.leftGateRect, sunsetOrange)
+        fillOutsideInscribedEllipse(ringedBitmap, config.rightGateRect, sunsetOrange)
+        val purpleNeon = Color.HSVToColor(floatArrayOf(285f, 0.85f, 0.86f))
+        val goldNeon = Color.HSVToColor(floatArrayOf(50f, 0.85f, 0.92f))
+        drawOvalGateRing(ringedBitmap, config.leftGateRect, purpleNeon, ringThicknessFraction = 0.16f)
+        drawOvalGateRing(ringedBitmap, config.rightGateRect, goldNeon, ringThicknessFraction = 0.16f)
+
+        val ringedResult = GateDetector.analyzeGates(ringedBitmap, config)
+        ringedBitmap.recycle()
+
+        assertNotNull(ringedResult)
+        assertFalse(ringedResult!!.winnerIsLeft)
+        assertEquals(GateTier.PURPLE, ringedResult.left.tier)
+        assertEquals(GateTier.GOLD, ringedResult.right.tier)
+        assertEquals("Золотые > Фиолетовые", ringedResult.comparisonSummary)
+    }
+
+    @Test
     fun `gateConfigRepository uses raised default rects above chat and persists changes`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = GateConfigRepository.getInstance(context)
@@ -333,7 +370,7 @@ class GateDetectorTest {
 
         val initial = repo.getConfig()
         assertTrue(initial.isEnabled)
-        assertEquals(3500L, initial.cooldownMs)
+        assertEquals(1500L, initial.cooldownMs)
         assertEquals(0.14f, initial.leftGateRect.left, 0.001f)
         assertEquals(0.34f, initial.leftGateRect.top, 0.001f)
         assertEquals(0.45f, initial.leftGateRect.right, 0.001f)
@@ -360,6 +397,33 @@ class GateDetectorTest {
         assertEquals(0.14f, repo.getConfig().leftGateRect.left, 0.001f)
         repo.setEnabled(true)
         repo.setCooldownMs(GateConfig.DEFAULT_COOLDOWN_MS)
+    }
+
+    private fun fillOutsideInscribedEllipse(bitmap: Bitmap, relRect: RectF, color: Int) {
+        val left = (relRect.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val top = (relRect.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val right = (relRect.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
+        val bottom = (relRect.bottom * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
+        val rectW = right - left
+        val rectH = bottom - top
+        val pixels = IntArray(rectW * rectH)
+        bitmap.getPixels(pixels, 0, rectW, left, top, rectW, rectH)
+
+        val cx = rectW * 0.5f
+        val cy = rectH * 0.5f
+        val rx = (rectW * 0.5f).coerceAtLeast(1f)
+        val ry = (rectH * 0.5f).coerceAtLeast(1f)
+        for (y in 0 until rectH) {
+            val normDy = (y - cy) / ry
+            val normDySq = normDy * normDy
+            for (x in 0 until rectW) {
+                val normDx = (x - cx) / rx
+                if (normDx * normDx + normDySq > 1.0f) {
+                    pixels[y * rectW + x] = color
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, rectW, left, top, rectW, rectH)
     }
 
     private fun createFilledBitmap(width: Int, height: Int, color: Int): Bitmap {

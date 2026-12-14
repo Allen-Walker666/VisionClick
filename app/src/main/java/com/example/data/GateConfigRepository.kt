@@ -64,9 +64,19 @@ class GateConfigRepository private constructor(context: Context) {
         val defaultLeft = GateConfig.defaultLeftGateRect()
         val defaultRight = GateConfig.defaultRightGateRect()
         val isEnabled = prefs.getBoolean(KEY_ENABLED, true)
-        val cooldownMs =
+        var cooldownMs =
             prefs.getLong(KEY_COOLDOWN_MS, GateConfig.DEFAULT_COOLDOWN_MS)
                 .coerceIn(GateConfig.MIN_COOLDOWN_MS, GateConfig.MAX_COOLDOWN_MS)
+        if (!prefs.getBoolean(KEY_COOLDOWN_MIGRATED_V200, false)) {
+            if (cooldownMs == LEGACY_DEFAULT_COOLDOWN_MS) {
+                cooldownMs = GateConfig.DEFAULT_COOLDOWN_MS
+            }
+            prefs
+                .edit()
+                .putLong(KEY_COOLDOWN_MS, cooldownMs)
+                .putBoolean(KEY_COOLDOWN_MIGRATED_V200, true)
+                .apply()
+        }
 
         val leftRect =
             RectF(
@@ -121,6 +131,8 @@ class GateConfigRepository private constructor(context: Context) {
         private const val KEY_RIGHT_T = "right_gate_t"
         private const val KEY_RIGHT_R = "right_gate_r"
         private const val KEY_RIGHT_B = "right_gate_b"
+        private const val KEY_COOLDOWN_MIGRATED_V200 = "gate_cooldown_migrated_v200"
+        private const val LEGACY_DEFAULT_COOLDOWN_MS = 3500L
 
         @Volatile private var instance: GateConfigRepository? = null
 

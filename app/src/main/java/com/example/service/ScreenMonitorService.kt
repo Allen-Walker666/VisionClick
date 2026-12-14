@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
@@ -85,6 +86,7 @@ data class MonitorStatusInfo(
     val lastClickY: Int? = null,
     val cooldownMs: Long = 0L,
     val errorMessage: String? = null,
+    val heartbeatCount: Long = 0L,
 )
 
 /**
@@ -112,6 +114,10 @@ class ScreenMonitorService : Service() {
     private var lastValidBitmap: Bitmap? = null
     private var scanJob: Job? = null
     private var crosshairJob: Job? = null
+    private val wakeLockLock = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var lastWakeLockRefreshAt: Long = 0L
+    @Volatile private var heartbeatCounter: Long = 0L
 
     @Volatile private var lastGateTriggeredAt: Long = 0L
     @Volatile private var isCrosshairCapturing: Boolean = false
@@ -211,6 +217,8 @@ class ScreenMonitorService : Service() {
 
         _isRunning.value = true
         _isPaused.value = false
+        heartbeatCounter = 0L
+        acquireOrRefreshWakeLock(force = true)
         publishState(MonitorState.SCANNING)
 
         if (Settings.canDrawOverlays(this)) {
@@ -366,80 +374,83 @@ class ScreenMonitorService : Service() {
         scanJob =
             serviceScope.launch {
                 while (isActive) {
-                    val interactiveOverlayOpen = overlayManager?.isInteractiveOverlayOpen == true
-                    if (_isPaused.value || isCrosshairCapturing || interactiveOverlayOpen) {
-                        stabilityTracker.reset()
-                        if (_isPaused.value && _monitorState.value != MonitorState.IDLE) {
-                            publishState(MonitorState.IDLE)
+                    try {
+                        val interactiveOverlayOpen = overlayManager?.isInteractiveOverlayOpen == true
+                        if (_isPaused.value || isCrosshairCapturing || interactiveOverlayOpen) {
+                            stabilityTracker.reset()
+                            if (_isPaused.value) {
+                                releaseWakeLock()
+                                if (_monitorState.value != MonitorState.IDLE) {
+                                    publishState(MonitorState.IDLE)
+                                }
+                            }
+                            delay(PAUSED_POLL_INTERVAL_MS)
+                            continue
                         }
-                        delay(PAUSED_POLL_INTERVAL_MS)
-                        continue
-                    }
 
-                    val enabledRules = ruleRepository.getEnabledRules()
-                    val gateConfig = gateConfigRepository.getConfig()
-                    if (enabledRules.isEmpty() && !gateConfig.isEnabled) {
-                        stabilityTracker.reset()
-                        if (
-                            _monitorState.value != MonitorState.IDLE ||
-                                _statusInfo.value.activeRulesCount != 0
-                        ) {
-                            publishState(MonitorState.IDLE, activeRulesCount = 0)
+                        acquireOrRefreshWakeLock(force = false)
+
+                        val enabledRules = ruleRepository.getEnabledRules()
+                        val gateConfig = gateConfigRepository.getConfig()
+                        if (enabledRules.isEmpty() && !gateConfig.isEnabled) {
+                            stabilityTracker.reset()
+                            if (
+                                _monitorState.value != MonitorState.IDLE ||
+                                    _statusInfo.value.activeRulesCount != 0
+                            ) {
+                                publishState(MonitorState.IDLE, activeRulesCount = 0)
+                            }
+                            delay(SCAN_LOOP_INTERVAL_MS)
+                            continue
                         }
-                        delay(OCR_SCAN_INTERVAL_MS)
-                        continue
-                    }
 
-                    val hasTextRules =
-                        enabledRules.any { rule ->
-                            (!rule.isTemplateRule && rule.actionText.isNotBlank()) ||
-                                (rule.isTemplateRule && rule.triggerText.isNotBlank())
-                        }
-                    val cycleDelayMs =
-                        if (hasTextRules) OCR_SCAN_INTERVAL_MS else FAST_SCAN_INTERVAL_MS
+                        val hasTextRules =
+                            enabledRules.any { rule ->
+                                (!rule.isTemplateRule && rule.actionText.isNotBlank()) ||
+                                    (rule.isTemplateRule && rule.triggerText.isNotBlank())
+                            }
 
-                    if (
-                        _monitorState.value != MonitorState.SCANNING ||
-                            _statusInfo.value.activeRulesCount != enabledRules.size
-                    ) {
+                        heartbeatCounter++
                         publishState(
                             state = MonitorState.SCANNING,
                             activeRulesCount = enabledRules.size,
+                            heartbeatCount = heartbeatCounter,
                         )
-                    }
 
-                    val overlayScreenBounds =
-                        withContext(Dispatchers.Main.immediate) {
-                            overlayManager?.getOverlayScreenBounds()
-                        }
-
-                    val freshFrame = acquireLatestFrameBitmap()
-                    val frameBitmap =
-                        if (freshFrame != null) {
-                            cacheValidFrame(freshFrame)
-                            freshFrame
-                        } else {
-                            copyLastValidFrame()
-                        }
-                    if (frameBitmap == null) {
-                        stabilityTracker.reset()
-                        delay(FAST_SCAN_INTERVAL_MS)
-                        continue
-                    }
-
-                    val nowMs = System.currentTimeMillis()
-                    var gateMatch: GateDetectionResult? = null
-                    val ruleMatch =
-                        try {
-                            // Stage 1: Gate detection FIRST (~5 ms). When gates are detected,
-                            // skip template matching and slow Tesseract OCR completely.
-                            if (
-                                gateConfig.isEnabled &&
-                                    (nowMs - lastGateTriggeredAt) >= gateConfig.cooldownMs
-                            ) {
-                                gateMatch = GateDetector.analyzeGates(frameBitmap, gateConfig)
+                        val overlayScreenBounds =
+                            withContext(Dispatchers.Main.immediate) {
+                                overlayManager?.getOverlayScreenBounds()
                             }
 
+                        // Pull fresh frame when screen redrew, or ALWAYS reuse cached lastValidBitmap
+                        // on static screens so the loop never stalls waiting for SurfaceFlinger.
+                        val freshFrame = acquireLatestFrameBitmap()
+                        val frameBitmap =
+                            if (freshFrame != null) {
+                                cacheValidFrame(freshFrame)
+                                freshFrame
+                            } else {
+                                copyLastValidFrame()
+                            }
+                        if (frameBitmap == null || frameBitmap.isRecycled) {
+                            stabilityTracker.reset()
+                            delay(SCAN_LOOP_INTERVAL_MS)
+                            continue
+                        }
+
+                        val nowMs = System.currentTimeMillis()
+                        var gateMatch: GateDetectionResult? = null
+
+                        // Stage 1: Gate detection FIRST (~5 ms). When gates are detected, skip
+                        // template matching and slow Tesseract OCR completely.
+                        if (
+                            gateConfig.isEnabled &&
+                                (nowMs - lastGateTriggeredAt) >= gateConfig.cooldownMs
+                        ) {
+                            gateMatch = GateDetector.analyzeGates(frameBitmap, gateConfig)
+                        }
+
+                        val ruleMatch =
                             if (gateMatch != null || enabledRules.isEmpty()) {
                                 null
                             } else {
@@ -477,211 +488,213 @@ class ScreenMonitorService : Service() {
                                     nowMs = nowMs,
                                 )
                             }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (ex: Exception) {
-                            Log.e(TAG, "Frame analysis failed", ex)
-                            publishState(
-                                state = MonitorState.ERROR,
-                                errorMessage =
-                                    ex.localizedMessage
-                                        ?: getString(R.string.monitor_error_ocr_failed),
-                            )
-                            null
-                        } finally {
-                            if (!frameBitmap.isRecycled) {
-                                frameBitmap.recycle()
+
+                        if (gateMatch != null) {
+                            val (realX, realY) =
+                                VisionEngine.mapToScreenCoordinates(
+                                    bitmapX = gateMatch.centerX,
+                                    bitmapY = gateMatch.centerY,
+                                    captureWidth = captureWidth,
+                                    captureHeight = captureHeight,
+                                    screenWidth = realScreenWidth,
+                                    screenHeight = realScreenHeight,
+                                )
+
+                            val gateCandidate =
+                                PendingClickTarget.Gate(
+                                    leftTier = gateMatch.left.tier,
+                                    rightTier = gateMatch.right.tier,
+                                    winnerIsLeft = gateMatch.winnerIsLeft,
+                                    centerX = realX,
+                                    centerY = realY,
+                                )
+                            if (!stabilityTracker.submitAndConfirm(gateCandidate)) {
+                                // Fast 120ms follow-up frame confirmation before clicking gates.
+                                delay(GATE_CONFIRM_INTERVAL_MS)
+                                continue
                             }
-                        }
 
-                    if (gateMatch != null) {
-                        val (realX, realY) =
-                            VisionEngine.mapToScreenCoordinates(
-                                bitmapX = gateMatch.centerX,
-                                bitmapY = gateMatch.centerY,
-                                captureWidth = captureWidth,
-                                captureHeight = captureHeight,
-                                screenWidth = realScreenWidth,
-                                screenHeight = realScreenHeight,
-                            )
+                            val accessibilityService = SmartClickAccessibilityService.instance
+                            if (accessibilityService == null) {
+                                publishState(
+                                    state = MonitorState.ERROR,
+                                    activeRulesCount = enabledRules.size,
+                                    lastRuleName = gateMatch.comparisonSummary,
+                                    lastMatchedAction = gateMatch.comparisonLog,
+                                    errorMessage =
+                                        getString(R.string.overlay_toast_accessibility_missing),
+                                )
+                                delay(ERROR_RECOVERY_DELAY_MS)
+                                continue
+                            }
 
-                        val gateCandidate =
-                            PendingClickTarget.Gate(
-                                leftTier = gateMatch.left.tier,
-                                rightTier = gateMatch.right.tier,
-                                winnerIsLeft = gateMatch.winnerIsLeft,
-                                centerX = realX,
-                                centerY = realY,
-                            )
-                        if (!stabilityTracker.submitAndConfirm(gateCandidate)) {
-                            // Fast 120ms follow-up frame confirmation before clicking gates.
-                            delay(GATE_CONFIRM_INTERVAL_MS)
-                            continue
-                        }
-
-                        val accessibilityService = SmartClickAccessibilityService.instance
-                        if (accessibilityService == null) {
                             publishState(
-                                state = MonitorState.ERROR,
+                                state = MonitorState.CLICKED,
                                 activeRulesCount = enabledRules.size,
                                 lastRuleName = gateMatch.comparisonSummary,
                                 lastMatchedAction = gateMatch.comparisonLog,
-                                errorMessage = getString(R.string.overlay_toast_accessibility_missing),
+                                lastClickX = realX.toInt(),
+                                lastClickY = realY.toInt(),
+                                cooldownMs = gateConfig.cooldownMs,
                             )
-                            delay(FAST_SCAN_INTERVAL_MS)
-                            continue
-                        }
 
-                        publishState(
-                            state = MonitorState.CLICKED,
-                            activeRulesCount = enabledRules.size,
-                            lastRuleName = gateMatch.comparisonSummary,
-                            lastMatchedAction = gateMatch.comparisonLog,
-                            lastClickX = realX.toInt(),
-                            lastClickY = realY.toInt(),
-                            cooldownMs = gateConfig.cooldownMs,
-                        )
-
-                        val needsTemporaryHide =
-                            overlayScreenBounds?.contains(realX.toInt(), realY.toInt()) == true
-                        val dispatched =
-                            if (needsTemporaryHide) {
-                                withContext(Dispatchers.Main.immediate) {
-                                    overlayManager?.setTemporarilyHidden(true)
-                                }
-                                try {
-                                    delay(OVERLAY_TAP_CLEAR_DELAY_MS)
-                                    accessibilityService.performSmartClickAsync(realX, realY)
-                                } finally {
+                            val needsTemporaryHide =
+                                overlayScreenBounds?.contains(realX.toInt(), realY.toInt()) == true
+                            val dispatched =
+                                if (needsTemporaryHide) {
                                     withContext(Dispatchers.Main.immediate) {
-                                        overlayManager?.setTemporarilyHidden(false)
+                                        overlayManager?.setTemporarilyHidden(true)
                                     }
+                                    try {
+                                        delay(OVERLAY_TAP_CLEAR_DELAY_MS)
+                                        accessibilityService.performSmartClickAsync(realX, realY)
+                                    } finally {
+                                        withContext(Dispatchers.Main.immediate) {
+                                            overlayManager?.setTemporarilyHidden(false)
+                                        }
+                                    }
+                                } else {
+                                    accessibilityService.performSmartClickAsync(realX, realY)
                                 }
-                            } else {
-                                accessibilityService.performSmartClickAsync(realX, realY)
+
+                            if (!dispatched) {
+                                publishState(
+                                    state = MonitorState.ERROR,
+                                    activeRulesCount = enabledRules.size,
+                                    lastRuleName = gateMatch.comparisonSummary,
+                                    lastMatchedAction = gateMatch.comparisonLog,
+                                    errorMessage = getString(R.string.monitor_error_gesture_failed),
+                                )
+                                delay(ERROR_RECOVERY_DELAY_MS)
+                                continue
                             }
 
-                        if (!dispatched) {
+                            // 1500ms gate cooldown: if the game drops the tap during transition
+                            // and gates remain visible 1.5s later, the loop retries automatically.
+                            lastGateTriggeredAt = System.currentTimeMillis()
                             publishState(
-                                state = MonitorState.ERROR,
+                                state = MonitorState.COOLDOWN,
                                 activeRulesCount = enabledRules.size,
                                 lastRuleName = gateMatch.comparisonSummary,
                                 lastMatchedAction = gateMatch.comparisonLog,
-                                errorMessage = getString(R.string.monitor_error_gesture_failed),
+                                lastClickX = realX.toInt(),
+                                lastClickY = realY.toInt(),
+                                cooldownMs = gateConfig.cooldownMs,
                             )
-                            delay(FAST_SCAN_INTERVAL_MS)
+                            delay(SCAN_LOOP_INTERVAL_MS)
                             continue
                         }
 
-                        lastGateTriggeredAt = System.currentTimeMillis()
-                        publishState(
-                            state = MonitorState.COOLDOWN,
-                            activeRulesCount = enabledRules.size,
-                            lastRuleName = gateMatch.comparisonSummary,
-                            lastMatchedAction = gateMatch.comparisonLog,
-                            lastClickX = realX.toInt(),
-                            lastClickY = realY.toInt(),
-                            cooldownMs = gateConfig.cooldownMs,
-                        )
-                        delay(FAST_SCAN_INTERVAL_MS)
-                        continue
-                    }
+                        if (ruleMatch != null) {
+                            val (realX, realY) =
+                                VisionEngine.mapToScreenCoordinates(
+                                    bitmapX = ruleMatch.centerX,
+                                    bitmapY = ruleMatch.centerY,
+                                    captureWidth = captureWidth,
+                                    captureHeight = captureHeight,
+                                    screenWidth = realScreenWidth,
+                                    screenHeight = realScreenHeight,
+                                )
 
-                    if (ruleMatch != null) {
-                        val (realX, realY) =
-                            VisionEngine.mapToScreenCoordinates(
-                                bitmapX = ruleMatch.centerX,
-                                bitmapY = ruleMatch.centerY,
-                                captureWidth = captureWidth,
-                                captureHeight = captureHeight,
-                                screenWidth = realScreenWidth,
-                                screenHeight = realScreenHeight,
-                            )
-
-                        val ruleCandidate =
-                            PendingClickTarget.Rule(
-                                ruleId = ruleMatch.rule.id,
-                                centerX = realX,
-                                centerY = realY,
-                            )
-                        if (!stabilityTracker.submitAndConfirm(ruleCandidate)) {
-                            delay(FAST_SCAN_INTERVAL_MS)
-                            continue
-                        }
-
-                        val matchedActionLabel =
-                            ruleMatch.matchedActionText.ifBlank { ruleMatch.rule.name }
-                        val accessibilityService = SmartClickAccessibilityService.instance
-                        if (accessibilityService == null) {
-                            publishState(
-                                state = MonitorState.ERROR,
-                                activeRulesCount = enabledRules.size,
-                                lastRuleName = ruleMatch.rule.name,
-                                lastMatchedAction = matchedActionLabel,
-                                errorMessage = getString(R.string.overlay_toast_accessibility_missing),
-                            )
-                            delay(cycleDelayMs)
-                            continue
-                        }
-
-                        publishState(
-                            state = MonitorState.CLICKED,
-                            activeRulesCount = enabledRules.size,
-                            lastRuleName = ruleMatch.rule.name,
-                            lastMatchedAction = matchedActionLabel,
-                            lastClickX = realX.toInt(),
-                            lastClickY = realY.toInt(),
-                            cooldownMs = ruleMatch.cooldownMs,
-                        )
-
-                        // Temporarily hide overlay only if the click coordinate overlaps the bar.
-                        val needsTemporaryHide =
-                            overlayScreenBounds?.contains(realX.toInt(), realY.toInt()) == true
-                        val dispatched =
-                            if (needsTemporaryHide) {
-                                withContext(Dispatchers.Main.immediate) {
-                                    overlayManager?.setTemporarilyHidden(true)
-                                }
-                                try {
-                                    delay(OVERLAY_TAP_CLEAR_DELAY_MS)
-                                    accessibilityService.performSmartClickAsync(realX, realY)
-                                } finally {
-                                    withContext(Dispatchers.Main.immediate) {
-                                        overlayManager?.setTemporarilyHidden(false)
-                                    }
-                                }
-                            } else {
-                                accessibilityService.performSmartClickAsync(realX, realY)
+                            val ruleCandidate =
+                                PendingClickTarget.Rule(
+                                    ruleId = ruleMatch.rule.id,
+                                    centerX = realX,
+                                    centerY = realY,
+                                )
+                            if (!stabilityTracker.submitAndConfirm(ruleCandidate)) {
+                                delay(SCAN_LOOP_INTERVAL_MS)
+                                continue
                             }
 
-                        if (!dispatched) {
+                            val matchedActionLabel =
+                                ruleMatch.matchedActionText.ifBlank { ruleMatch.rule.name }
+                            val accessibilityService = SmartClickAccessibilityService.instance
+                            if (accessibilityService == null) {
+                                publishState(
+                                    state = MonitorState.ERROR,
+                                    activeRulesCount = enabledRules.size,
+                                    lastRuleName = ruleMatch.rule.name,
+                                    lastMatchedAction = matchedActionLabel,
+                                    errorMessage =
+                                        getString(R.string.overlay_toast_accessibility_missing),
+                                )
+                                delay(ERROR_RECOVERY_DELAY_MS)
+                                continue
+                            }
+
                             publishState(
-                                state = MonitorState.ERROR,
+                                state = MonitorState.CLICKED,
                                 activeRulesCount = enabledRules.size,
                                 lastRuleName = ruleMatch.rule.name,
                                 lastMatchedAction = matchedActionLabel,
-                                errorMessage = getString(R.string.monitor_error_gesture_failed),
+                                lastClickX = realX.toInt(),
+                                lastClickY = realY.toInt(),
+                                cooldownMs = ruleMatch.cooldownMs,
                             )
-                            delay(cycleDelayMs)
-                            continue
-                        }
 
-                        // Record independent cooldown only for this triggered rule so other rules
-                        // remain unblocked on the very next scan tick.
-                        ruleLastTriggeredAt[ruleMatch.rule.id] = System.currentTimeMillis()
+                            // Temporarily hide overlay only if the click coordinate overlaps the bar.
+                            val needsTemporaryHide =
+                                overlayScreenBounds?.contains(realX.toInt(), realY.toInt()) == true
+                            val dispatched =
+                                if (needsTemporaryHide) {
+                                    withContext(Dispatchers.Main.immediate) {
+                                        overlayManager?.setTemporarilyHidden(true)
+                                    }
+                                    try {
+                                        delay(OVERLAY_TAP_CLEAR_DELAY_MS)
+                                        accessibilityService.performSmartClickAsync(realX, realY)
+                                    } finally {
+                                        withContext(Dispatchers.Main.immediate) {
+                                            overlayManager?.setTemporarilyHidden(false)
+                                        }
+                                    }
+                                } else {
+                                    accessibilityService.performSmartClickAsync(realX, realY)
+                                }
+
+                            if (!dispatched) {
+                                publishState(
+                                    state = MonitorState.ERROR,
+                                    activeRulesCount = enabledRules.size,
+                                    lastRuleName = ruleMatch.rule.name,
+                                    lastMatchedAction = matchedActionLabel,
+                                    errorMessage = getString(R.string.monitor_error_gesture_failed),
+                                )
+                                delay(ERROR_RECOVERY_DELAY_MS)
+                                continue
+                            }
+
+                            // Record independent cooldown only for this triggered rule so other rules
+                            // remain unblocked on the very next scan tick.
+                            ruleLastTriggeredAt[ruleMatch.rule.id] = System.currentTimeMillis()
+                            publishState(
+                                state = MonitorState.COOLDOWN,
+                                activeRulesCount = enabledRules.size,
+                                lastRuleName = ruleMatch.rule.name,
+                                lastMatchedAction = matchedActionLabel,
+                                lastClickX = realX.toInt(),
+                                lastClickY = realY.toInt(),
+                                cooldownMs = ruleMatch.cooldownMs,
+                            )
+                            delay(SCAN_LOOP_INTERVAL_MS)
+                        } else {
+                            stabilityTracker.submitAndConfirm(null)
+                            delay(SCAN_LOOP_INTERVAL_MS)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Scan loop tick recovered from unexpected error", t)
+                        val shortError =
+                            t.message?.trim()?.take(42)?.ifBlank { null }
+                                ?: t.javaClass.simpleName
                         publishState(
-                            state = MonitorState.COOLDOWN,
-                            activeRulesCount = enabledRules.size,
-                            lastRuleName = ruleMatch.rule.name,
-                            lastMatchedAction = matchedActionLabel,
-                            lastClickX = realX.toInt(),
-                            lastClickY = realY.toInt(),
-                            cooldownMs = ruleMatch.cooldownMs,
+                            state = MonitorState.ERROR,
+                            errorMessage = shortError,
+                            heartbeatCount = heartbeatCounter,
                         )
-                        delay(cycleDelayMs)
-                    } else {
-                        stabilityTracker.submitAndConfirm(null)
-                        delay(cycleDelayMs)
+                        delay(ERROR_RECOVERY_DELAY_MS)
                     }
                 }
             }
@@ -962,11 +975,9 @@ class ScreenMonitorService : Service() {
         val copy =
             runCatching { source.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
         synchronized(frameCacheLock) {
-            val previous = lastValidBitmap
+            // Never manually recycle previous lastValidBitmap — let Android's native GC reclaim
+            // it safely once no active analysis or crosshair capture references it.
             lastValidBitmap = copy
-            if (previous != null && previous !== copy && !previous.isRecycled) {
-                previous.recycle()
-            }
         }
     }
 
@@ -980,17 +991,14 @@ class ScreenMonitorService : Service() {
 
     private fun clearLastValidFrame() {
         synchronized(frameCacheLock) {
-            val previous = lastValidBitmap
             lastValidBitmap = null
-            if (previous != null && !previous.isRecycled) {
-                previous.recycle()
-            }
         }
     }
 
     /**
      * Pulls the freshest frame from [imageReader], copies RGBA_8888 bytes into a tightly cropped
-     * [Bitmap], and immediately closes the [Image] and recycles any padded buffer bitmap.
+     * [Bitmap], and ALWAYS closes the [Image] inside `finally` so the ImageReader buffer queue
+     * can never fill up and stall capture.
      */
     private fun acquireLatestFrameBitmap(): Bitmap? {
         val image: Image =
@@ -998,8 +1006,8 @@ class ScreenMonitorService : Service() {
                 val reader = imageReader ?: return null
                 try {
                     reader.acquireLatestImage()
-                } catch (ex: IllegalStateException) {
-                    Log.w(TAG, "ImageReader busy while acquiring latest image", ex)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "ImageReader busy while acquiring latest image", t)
                     null
                 }
             } ?: return null
@@ -1023,16 +1031,54 @@ class ScreenMonitorService : Service() {
             if (paddedWidth == width) {
                 paddedBitmap
             } else {
-                try {
-                    Bitmap.createBitmap(paddedBitmap, 0, 0, width, height)
-                } finally {
-                    if (!paddedBitmap.isRecycled) {
-                        paddedBitmap.recycle()
-                    }
-                }
+                Bitmap.createBitmap(paddedBitmap, 0, 0, width, height)
             }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to decode frame from ImageReader", t)
+            null
         } finally {
-            image.close()
+            runCatching { image.close() }
+        }
+    }
+
+    private fun acquireOrRefreshWakeLock(force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        synchronized(wakeLockLock) {
+            val existing = wakeLock
+            val needsRefresh =
+                force ||
+                    existing == null ||
+                    !existing.isHeld ||
+                    (nowMs - lastWakeLockRefreshAt) >= WAKE_LOCK_REFRESH_INTERVAL_MS
+            if (!needsRefresh) return
+
+            runCatching {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val lock =
+                    existing
+                        ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                            setReferenceCounted(false)
+                        }
+                lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+                wakeLock = lock
+                lastWakeLockRefreshAt = nowMs
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to acquire/refresh PARTIAL_WAKE_LOCK", err)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        synchronized(wakeLockLock) {
+            runCatching {
+                val lock = wakeLock
+                if (lock != null && lock.isHeld) {
+                    lock.release()
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to release PARTIAL_WAKE_LOCK", err)
+            }
+            lastWakeLockRefreshAt = 0L
         }
     }
 
@@ -1045,7 +1091,15 @@ class ScreenMonitorService : Service() {
         lastClickY: Int? = _statusInfo.value.lastClickY,
         cooldownMs: Long = if (state == MonitorState.COOLDOWN) _statusInfo.value.cooldownMs else 0L,
         errorMessage: String? = null,
+        heartbeatCount: Long = heartbeatCounter,
     ) {
+        val prev = _statusInfo.value
+        val notificationRelevantChange =
+            prev.state != state ||
+                prev.activeRulesCount != activeRulesCount ||
+                prev.lastRuleName != lastRuleName ||
+                prev.errorMessage != errorMessage
+
         _monitorState.value = state
         _statusInfo.value =
             MonitorStatusInfo(
@@ -1057,10 +1111,13 @@ class ScreenMonitorService : Service() {
                 lastClickY = lastClickY,
                 cooldownMs = cooldownMs,
                 errorMessage = errorMessage,
+                heartbeatCount = heartbeatCount,
             )
-        mainHandler.post {
-            if (_isRunning.value) {
-                updateNotification(state = state, isPaused = _isPaused.value)
+        if (notificationRelevantChange) {
+            mainHandler.post {
+                if (_isRunning.value) {
+                    updateNotification(state = state, isPaused = _isPaused.value)
+                }
             }
         }
     }
@@ -1069,6 +1126,11 @@ class ScreenMonitorService : Service() {
         if (_monitorState.value == MonitorState.CAPTURE_STOPPED) return
         val nextPaused = !_isPaused.value
         _isPaused.value = nextPaused
+        if (nextPaused) {
+            releaseWakeLock()
+        } else {
+            acquireOrRefreshWakeLock(force = true)
+        }
         val nextState = if (nextPaused) MonitorState.IDLE else MonitorState.SCANNING
         publishState(nextState)
     }
@@ -1171,9 +1233,11 @@ class ScreenMonitorService : Service() {
 
     override fun onDestroy() {
         isStoppingManually = true
+        releaseWakeLock()
         releaseCaptureSession(clearCachedFrame = true)
         ruleLastTriggeredAt.clear()
         lastGateTriggeredAt = 0L
+        heartbeatCounter = 0L
         stabilityTracker.reset()
         overlayManager?.destroy()
         overlayManager = null
@@ -1190,11 +1254,14 @@ class ScreenMonitorService : Service() {
     companion object {
         private const val TAG = "ScreenMonitorService"
         private const val VIRTUAL_DISPLAY_NAME = "VisionClickCapture"
+        private const val WAKE_LOCK_TAG = "VisionClick:ScreenMonitorWakeLock"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val WAKE_LOCK_REFRESH_INTERVAL_MS = 5L * 60L * 1000L
         private const val CAPTURE_SCALE_FACTOR = 1
-        private const val IMAGE_READER_MAX_IMAGES = 2
+        private const val IMAGE_READER_MAX_IMAGES = 3
         private const val GATE_CONFIRM_INTERVAL_MS = 120L
-        private const val FAST_SCAN_INTERVAL_MS = 220L
-        private const val OCR_SCAN_INTERVAL_MS = 600L
+        private const val SCAN_LOOP_INTERVAL_MS = 200L
+        private const val ERROR_RECOVERY_DELAY_MS = 500L
         private const val PAUSED_POLL_INTERVAL_MS = 350L
         private const val OVERLAY_CAPTURE_HIDE_DELAY_MS = 120L
         private const val CROSSHAIR_RETRY_DELAY_MS = 120L

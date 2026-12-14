@@ -950,6 +950,9 @@ class OverlayManager(
             info.lastRuleName?.takeIf { it.isNotBlank() }
                 ?: info.lastMatchedAction?.takeIf { it.isNotBlank() }
 
+        val heartbeatSuffix =
+            if (info.heartbeatCount > 0L) " • ${info.heartbeatCount % 1000L}" else ""
+
         val label =
             when {
                 state == MonitorState.CAPTURE_STOPPED ->
@@ -960,9 +963,9 @@ class OverlayManager(
                         context.getString(
                             R.string.overlay_status_searching_count,
                             info.activeRulesCount,
-                        )
+                        ) + heartbeatSuffix
                     } else {
-                        context.getString(R.string.overlay_status_searching)
+                        context.getString(R.string.overlay_status_searching) + heartbeatSuffix
                     }
                 state == MonitorState.CLICKED ->
                     if (ruleTitle != null) {
@@ -976,12 +979,23 @@ class OverlayManager(
                     } else {
                         context.getString(R.string.monitor_state_cooldown)
                     }
-                state == MonitorState.ERROR -> context.getString(R.string.monitor_state_error)
+                state == MonitorState.ERROR ->
+                    info.errorMessage?.takeIf { it.isNotBlank() }?.let { "⚠ $it" }
+                        ?: context.getString(R.string.monitor_state_error)
                 else -> context.getString(R.string.monitor_state_idle)
             }
 
+        val dotAlpha =
+            if (state == MonitorState.SCANNING && !paused && info.heartbeatCount > 0L) {
+                if (info.heartbeatCount % 2L == 0L) 1.0f else 0.40f
+            } else {
+                1.0f
+            }
+
         statusDotView?.background = circleDrawable(dotColor)
+        statusDotView?.alpha = dotAlpha
         collapsedDotView?.background = circleDrawable(dotColor)
+        collapsedDotView?.alpha = dotAlpha
         (collapsedBubbleView?.background as? GradientDrawable)?.setStroke(dp(2), dotColor)
         statusTextView?.text = label
         startPauseButton?.text =

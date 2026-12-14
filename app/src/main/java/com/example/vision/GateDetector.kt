@@ -40,7 +40,7 @@ data class GateConfig(
         )
 
     companion object {
-        const val DEFAULT_COOLDOWN_MS = 3500L
+        const val DEFAULT_COOLDOWN_MS = 1500L
         const val MIN_COOLDOWN_MS = 500L
         const val MAX_COOLDOWN_MS = 30_000L
         const val MIN_NORMALIZED_EXTENT = 0.05f
@@ -115,7 +115,7 @@ object GateDetector {
     const val ORANGE_MIN_MEAN_RG = 72f
     const val TOP_STAR_BAND_FRACTION = 1f / 3f
     private const val MAX_STAR_SCORE = 50f
-    private const val SOLID_BACKGROUND_CORNER_LIMIT = 3
+    private const val SOLID_ELLIPSE_FILL_MAX_RATIO = 0.72f
 
     private const val DIAMOND_COMPONENT_MIN_RATIO = 0.012f
     private const val DIAMOND_CYAN_WHITE_SUM_MIN_RATIO = 0.040f
@@ -277,54 +277,66 @@ object GateDetector {
         var topBandSamples = 0
         var starPixelCount = 0
 
+        // Inscribed elliptical mask: ignore rectangular corners where orange sunset sky or red
+        // dungeon columns leak into the bounding box.
+        val cx = (zoneW - 1) * 0.5f
+        val cy = (zoneH - 1) * 0.5f
+        val invRx = 1f / (zoneW * 0.5f).coerceAtLeast(1f)
+        val invRy = 1f / (zoneH * 0.5f).coerceAtLeast(1f)
+
         var y = 0
         while (y < zoneH) {
             val rowOffset = y * zoneW
+            val normDy = (y - cy) * invRy
+            val normDySq = normDy * normDy
             val inStarBand = y < starBandHeight
             val inStarExcludeY = y < starExcludeBottom
             var x = 0
             while (x < zoneW) {
-                val pixel = pixels[rowOffset + x]
-                Color.colorToHSV(pixel, hsvBuffer)
-                val hue = hsvBuffer[0]
-                val sat = hsvBuffer[1]
-                val value = hsvBuffer[2]
+                val normDx = (x - cx) * invRx
+                if (normDx * normDx + normDySq <= 1.0f) {
+                    val pixel = pixels[rowOffset + x]
+                    Color.colorToHSV(pixel, hsvBuffer)
+                    val hue = hsvBuffer[0]
+                    val sat = hsvBuffer[1]
+                    val value = hsvBuffer[2]
 
-                if (isIcyCyanHsv(hue, sat, value)) icyCyanCount++
-                if (isWhiteRimHsv(sat, value)) whiteRimCount++
-                if (isLavenderGlowHsv(hue, sat, value)) lavenderGlowCount++
+                    if (isIcyCyanHsv(hue, sat, value)) icyCyanCount++
+                    if (isWhiteRimHsv(sat, value)) whiteRimCount++
+                    if (isLavenderGlowHsv(hue, sat, value)) lavenderGlowCount++
 
-                if (value >= MIN_RING_VAL && sat >= MIN_RING_SAT) {
-                    ringPixelCount++
-                    val rad = Math.toRadians(hue.toDouble())
-                    val sVal = sin(rad)
-                    val cVal = cos(rad)
-                    val r = (pixel ushr 16) and 0xFF
-                    val g = (pixel ushr 8) and 0xFF
-                    val rgDiff = (r - g).toLong()
+                    if (value >= MIN_RING_VAL && sat >= MIN_RING_SAT) {
+                        ringPixelCount++
+                        val rad = Math.toRadians(hue.toDouble())
+                        val sVal = sin(rad)
+                        val cVal = cos(rad)
+                        val r = (pixel ushr 16) and 0xFF
+                        val g = (pixel ushr 8) and 0xFF
+                        val rgDiff = (r - g).toLong()
 
-                    allHueSinSum += sVal
-                    allHueCosSum += cVal
-                    allRgDiffSum += rgDiff
+                        allHueSinSum += sVal
+                        allHueCosSum += cVal
+                        allRgDiffSum += rgDiff
 
-                    val inTopCenterStars =
-                        inStarExcludeY && x >= starExcludeLeft && x <= starExcludeRight
-                    if (!inTopCenterStars) {
-                        bodyRingCount++
-                        bodyHueSinSum += sVal
-                        bodyHueCosSum += cVal
-                        bodyRgDiffSum += rgDiff
+                        val inTopCenterStars =
+                            inStarExcludeY && x >= starExcludeLeft && x <= starExcludeRight
+                        if (!inTopCenterStars) {
+                            bodyRingCount++
+                            bodyHueSinSum += sVal
+                            bodyHueCosSum += cVal
+                            bodyRgDiffSum += rgDiff
+                        }
                     }
-                }
 
-                if (inStarBand) {
-                    topBandSamples++
-                    if (isStarPixelHsv(hue, sat, value)) {
-                        starPixelCount++
+                    if (inStarBand) {
+                        topBandSamples++
+                        if (isStarPixelHsv(hue, sat, value)) {
+                            starPixelCount++
+                        }
                     }
-                }
 
-                totalSamples++
+                    totalSamples++
+                }
                 x += SAMPLE_STEP_PX
             }
             y += SAMPLE_STEP_PX
@@ -351,18 +363,24 @@ object GateDetector {
         var meanRG = 0f
 
         // 1) Check DIAMOND first (pearlescent cyan + white rim / lavender glow) before all others.
+        // Reject solid bright panels that uniformly fill >72% of the entire ellipse.
         if (isPearlescentDiamond) {
-            val solidDiamondCorners = hasSolidDiamondCorners(pixels, zoneW, zoneH, hsvBuffer)
-            if (!solidDiamondCorners) {
+            val diamondFillRatio = (icyCyanRatio + whiteRimRatio + lavenderGlowRatio).coerceAtMost(1f)
+            if (diamondFillRatio < SOLID_ELLIPSE_FILL_MAX_RATIO) {
                 resolvedTier = GateTier.DIAMOND
-                dominantRatio = (icyCyanRatio + whiteRimRatio + lavenderGlowRatio).coerceAtMost(1f)
+                dominantRatio = diamondFillRatio
             }
         }
 
-        // 2) For remaining gates, require >= 2.5% bright saturated ring pixels and classify using
-        // circular mean Hue + average (R - G) channel difference (excluding top-center star strip
-        // when the main ring body has pixels so golden stars never contaminate Purple/Orange hues).
-        if (resolvedTier == GateTier.NONE && ringRatio >= MIN_RING_AREA_RATIO && ringPixelCount > 0) {
+        // 2) For remaining gates, require >= 2.5% bright saturated ring pixels inside the ellipse
+        // (and <72% so solid flat menu panels are rejected) and classify using circular mean Hue
+        // + average (R - G) channel difference.
+        if (
+            resolvedTier == GateTier.NONE &&
+                ringRatio >= MIN_RING_AREA_RATIO &&
+                ringRatio < SOLID_ELLIPSE_FILL_MAX_RATIO &&
+                ringPixelCount > 0
+        ) {
             val useBody = bodyRingCount >= (ringPixelCount / 3).coerceAtLeast(1)
             val sinSum = if (useBody) bodyHueSinSum else allHueSinSum
             val cosSum = if (useBody) bodyHueCosSum else allHueCosSum
@@ -374,10 +392,7 @@ object GateDetector {
             meanRG = rgSum.toFloat() / countForAvg.toFloat()
 
             val candidateTier = classifyRingMetrics(meanHue = meanHue, meanRG = meanRG)
-            if (
-                candidateTier != GateTier.NONE &&
-                    !hasSolidRingCorners(pixels, zoneW, zoneH, hsvBuffer)
-            ) {
+            if (candidateTier != GateTier.NONE) {
                 resolvedTier = candidateTier
                 dominantRatio = ringRatio
             }
@@ -577,60 +592,5 @@ object GateDetector {
         } else {
             analysis.tier.displayName
         }
-    }
-
-    private fun extractCornerPixels(pixels: IntArray, zoneW: Int, zoneH: Int): IntArray {
-        val insetX = (zoneW * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneW - 1) / 2)
-        val insetY = (zoneH * 0.03f).toInt().coerceIn(0, 2).coerceAtMost((zoneH - 1) / 2)
-        val rightX = (zoneW - 1 - insetX).coerceAtLeast(0)
-        val bottomY = (zoneH - 1 - insetY).coerceAtLeast(0)
-        return intArrayOf(
-            pixels[insetY * zoneW + insetX],
-            pixels[insetY * zoneW + rightX],
-            pixels[bottomY * zoneW + insetX],
-            pixels[bottomY * zoneW + rightX],
-        )
-    }
-
-    private fun hasSolidRingCorners(
-        pixels: IntArray,
-        zoneW: Int,
-        zoneH: Int,
-        hsvBuffer: FloatArray,
-    ): Boolean {
-        val cornerPixels = extractCornerPixels(pixels, zoneW, zoneH)
-        var matchingCorners = 0
-        for (pixel in cornerPixels) {
-            Color.colorToHSV(pixel, hsvBuffer)
-            if (hsvBuffer[2] >= MIN_RING_VAL && hsvBuffer[1] >= MIN_RING_SAT) {
-                matchingCorners++
-            }
-        }
-        return matchingCorners >= SOLID_BACKGROUND_CORNER_LIMIT
-    }
-
-    private fun hasSolidDiamondCorners(
-        pixels: IntArray,
-        zoneW: Int,
-        zoneH: Int,
-        hsvBuffer: FloatArray,
-    ): Boolean {
-        val cornerPixels = extractCornerPixels(pixels, zoneW, zoneH)
-        var matchingCorners = 0
-        for (pixel in cornerPixels) {
-            Color.colorToHSV(pixel, hsvBuffer)
-            val hue = hsvBuffer[0]
-            val sat = hsvBuffer[1]
-            val value = hsvBuffer[2]
-            if (
-                isIcyCyanHsv(hue, sat, value) ||
-                    isWhiteRimHsv(sat, value) ||
-                    isLavenderGlowHsv(hue, sat, value) ||
-                    classifyTierFromHsv(hue, sat, value) == GateTier.DIAMOND
-            ) {
-                matchingCorners++
-            }
-        }
-        return matchingCorners >= SOLID_BACKGROUND_CORNER_LIMIT
     }
 }
