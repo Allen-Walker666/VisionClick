@@ -953,31 +953,36 @@ class OverlayManager(
         val heartbeatSuffix =
             if (info.heartbeatCount > 0L) " • ${info.heartbeatCount % 1000L}" else ""
 
+        val customStatus = info.customStatusText?.takeIf { it.isNotBlank() }
+
         val label =
             when {
                 state == MonitorState.CAPTURE_STOPPED ->
                     context.getString(R.string.overlay_status_capture_stopped)
                 paused -> context.getString(R.string.overlay_status_paused)
                 state == MonitorState.SCANNING ->
-                    if (info.activeRulesCount > 0) {
-                        context.getString(
-                            R.string.overlay_status_searching_count,
-                            info.activeRulesCount,
-                        ) + heartbeatSuffix
-                    } else {
-                        context.getString(R.string.overlay_status_searching) + heartbeatSuffix
+                    when {
+                        customStatus != null -> customStatus + heartbeatSuffix
+                        info.activeRulesCount > 0 ->
+                            context.getString(
+                                R.string.overlay_status_searching_count,
+                                info.activeRulesCount,
+                            ) + heartbeatSuffix
+                        else -> context.getString(R.string.overlay_status_searching) + heartbeatSuffix
                     }
                 state == MonitorState.CLICKED ->
-                    if (ruleTitle != null) {
-                        context.getString(R.string.overlay_status_clicked_target, ruleTitle)
-                    } else {
-                        context.getString(R.string.monitor_state_clicked)
+                    when {
+                        customStatus != null -> customStatus
+                        ruleTitle != null ->
+                            context.getString(R.string.overlay_status_clicked_target, ruleTitle)
+                        else -> context.getString(R.string.monitor_state_clicked)
                     }
                 state == MonitorState.COOLDOWN ->
-                    if (ruleTitle != null) {
-                        context.getString(R.string.overlay_status_cooldown_target, ruleTitle)
-                    } else {
-                        context.getString(R.string.monitor_state_cooldown)
+                    when {
+                        customStatus != null -> customStatus
+                        ruleTitle != null ->
+                            context.getString(R.string.overlay_status_cooldown_target, ruleTitle)
+                        else -> context.getString(R.string.monitor_state_cooldown)
                     }
                 state == MonitorState.ERROR ->
                     info.errorMessage?.takeIf { it.isNotBlank() }?.let { "⚠ $it" }

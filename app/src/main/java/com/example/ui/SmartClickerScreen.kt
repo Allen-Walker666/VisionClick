@@ -121,6 +121,15 @@ fun SmartClickerScreen(
     onToggleGateAutoSelect: (Boolean) -> Unit,
     onGateCooldownChange: (Long) -> Unit,
     onResetGateZones: () -> Unit,
+    onToggleUseVlm: (Boolean) -> Unit,
+    onVlmProviderChange: (String) -> Unit,
+    onVlmApiKeyChange: (String) -> Unit,
+    onVlmModelNameChange: (String) -> Unit,
+    onVlmSelectModelPreset: (String) -> Unit,
+    onVlmEndpointChange: (String) -> Unit,
+    onVlmSystemPromptChange: (String) -> Unit,
+    onVlmResetPrompt: () -> Unit,
+    onVlmTestConnection: () -> Unit,
 ) {
     var editingRule by remember { mutableStateOf<ClickRule?>(null) }
     val bgGlowPrimary = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
@@ -164,6 +173,22 @@ fun SmartClickerScreen(
                         onTestClick = onTestClick,
                         onCheckUpdatesClick = onCheckUpdatesClick,
                         onRetryTessDataDownload = onRetryTessDataDownload,
+                    )
+                }
+
+                item(key = "vlm_settings_section") {
+                    VlmSettingsCard(
+                        vlmConfig = uiState.vlmConfig,
+                        testState = uiState.vlmTestState,
+                        onToggleUseVlm = onToggleUseVlm,
+                        onProviderChange = onVlmProviderChange,
+                        onApiKeyChange = onVlmApiKeyChange,
+                        onModelNameChange = onVlmModelNameChange,
+                        onSelectModelPreset = onVlmSelectModelPreset,
+                        onEndpointChange = onVlmEndpointChange,
+                        onSystemPromptChange = onVlmSystemPromptChange,
+                        onResetPrompt = onVlmResetPrompt,
+                        onTestConnection = onVlmTestConnection,
                     )
                 }
 
@@ -576,15 +601,17 @@ private fun MonitorStatusDetailStrip(info: MonitorStatusInfo) {
                     null
                 }
             MonitorState.COOLDOWN ->
-                if (info.lastRuleName != null && info.cooldownMs > 0L) {
-                    stringResource(
-                        R.string.monitor_detail_cooldown,
-                        info.lastRuleName,
-                        info.cooldownMs,
-                    )
-                } else {
-                    null
-                }
+                info.customStatusText?.takeIf { it.isNotBlank() }
+                    ?: if (info.lastRuleName != null && info.cooldownMs > 0L) {
+                        stringResource(
+                            R.string.monitor_detail_cooldown,
+                            info.lastRuleName,
+                            info.cooldownMs,
+                        )
+                    } else {
+                        null
+                    }
+            MonitorState.SCANNING -> info.customStatusText?.takeIf { it.isNotBlank() }
             else -> null
         } ?: return
 

@@ -45,6 +45,12 @@ import com.example.vision.PendingClickTarget
 import com.example.vision.TargetStabilityTracker
 import com.example.vision.TessDataManager
 import com.example.vision.VisionEngine
+import com.example.vlm.VlmClient
+import com.example.vlm.VlmConfig
+import com.example.vlm.VlmConfigRepository
+import com.example.vlm.VlmResponse
+import com.example.vlm.VlmTriggerDecision
+import com.example.vlm.VlmTriggerTracker
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -87,6 +93,7 @@ data class MonitorStatusInfo(
     val cooldownMs: Long = 0L,
     val errorMessage: String? = null,
     val heartbeatCount: Long = 0L,
+    val customStatusText: String? = null,
 )
 
 /**
@@ -103,9 +110,11 @@ class ScreenMonitorService : Service() {
     private val frameCacheLock = Any()
     private val ruleLastTriggeredAt = ConcurrentHashMap<String, Long>()
     private val stabilityTracker = TargetStabilityTracker()
+    private val vlmTriggerTracker = VlmTriggerTracker()
 
     private lateinit var ruleRepository: RuleRepository
     private lateinit var gateConfigRepository: GateConfigRepository
+    private lateinit var vlmConfigRepository: VlmConfigRepository
     private var visionEngine: VisionEngine? = null
     private var overlayManager: OverlayManager? = null
     private var mediaProjection: MediaProjection? = null
@@ -118,6 +127,9 @@ class ScreenMonitorService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var lastWakeLockRefreshAt: Long = 0L
     @Volatile private var heartbeatCounter: Long = 0L
+    @Volatile private var vlmRateLimitUntilMs: Long = 0L
+    @Volatile private var lastVlmStatusHint: String? = null
+    @Volatile private var wasVlmModeActive: Boolean = false
 
     @Volatile private var lastGateTriggeredAt: Long = 0L
     @Volatile private var isCrosshairCapturing: Boolean = false
@@ -152,6 +164,7 @@ class ScreenMonitorService : Service() {
         super.onCreate()
         ruleRepository = RuleRepository.getInstance(applicationContext)
         gateConfigRepository = GateConfigRepository.getInstance(applicationContext)
+        vlmConfigRepository = VlmConfigRepository.getInstance(applicationContext)
         visionEngine = VisionEngine(dataPath = TessDataManager.getDataPath(applicationContext))
         serviceScope.launch {
             TessDataManager.ensureRussianModelReady(applicationContext)
@@ -378,6 +391,7 @@ class ScreenMonitorService : Service() {
                         val interactiveOverlayOpen = overlayManager?.isInteractiveOverlayOpen == true
                         if (_isPaused.value || isCrosshairCapturing || interactiveOverlayOpen) {
                             stabilityTracker.reset()
+                            vlmTriggerTracker.reset()
                             if (_isPaused.value) {
                                 releaseWakeLock()
                                 if (_monitorState.value != MonitorState.IDLE) {
@@ -389,6 +403,22 @@ class ScreenMonitorService : Service() {
                         }
 
                         acquireOrRefreshWakeLock(force = false)
+
+                        val vlmConfig = vlmConfigRepository.getConfig()
+                        if (vlmConfig.useVlmMode) {
+                            if (!wasVlmModeActive) {
+                                stabilityTracker.reset()
+                                vlmTriggerTracker.reset()
+                                lastVlmStatusHint = null
+                                wasVlmModeActive = true
+                            }
+                            runVlmScanTick(vlmConfig)
+                            continue
+                        } else if (wasVlmModeActive) {
+                            vlmTriggerTracker.reset()
+                            lastVlmStatusHint = null
+                            wasVlmModeActive = false
+                        }
 
                         val enabledRules = ruleRepository.getEnabledRules()
                         val gateConfig = gateConfigRepository.getConfig()
@@ -698,6 +728,209 @@ class ScreenMonitorService : Service() {
                     }
                 }
             }
+    }
+
+    /**
+     * Executes a single 300 ms VLM-mode tick:
+     * - Checks API key presence and HTTP 429 rate-limit pause (10 s).
+     * - Measures 32x64 grid pixel delta to suppress API calls during active combat.
+     * - Sends screenshot to [VlmClient] when screen stabilizes (< 3.5% for 2 checks and >= 2500 ms)
+     *   or remains static > 5000 ms after last action (safety retry).
+     */
+    private suspend fun runVlmScanTick(vlmConfig: VlmConfig) {
+        if (vlmConfig.apiKey.isBlank()) {
+            vlmTriggerTracker.reset()
+            publishState(
+                state = MonitorState.ERROR,
+                errorMessage = getString(R.string.vlm_status_no_key),
+                heartbeatCount = heartbeatCounter,
+            )
+            delay(VLM_POLL_INTERVAL_MS)
+            return
+        }
+
+        val nowMs = System.currentTimeMillis()
+        if (nowMs < vlmRateLimitUntilMs) {
+            heartbeatCounter++
+            val rateLimitText = getString(R.string.vlm_status_rate_limit)
+            publishState(
+                state = MonitorState.COOLDOWN,
+                cooldownMs = vlmRateLimitUntilMs - nowMs,
+                customStatusText = rateLimitText,
+                heartbeatCount = heartbeatCounter,
+            )
+            delay(VLM_POLL_INTERVAL_MS)
+            return
+        }
+
+        val freshFrame = acquireLatestFrameBitmap()
+        val frameBitmap =
+            if (freshFrame != null) {
+                cacheValidFrame(freshFrame)
+                freshFrame
+            } else {
+                copyLastValidFrame()
+            }
+        if (frameBitmap == null || frameBitmap.isRecycled) {
+            delay(VLM_POLL_INTERVAL_MS)
+            return
+        }
+
+        heartbeatCounter++
+        val (decision, _) = vlmTriggerTracker.evaluateBitmap(frameBitmap, nowMs)
+        when (decision) {
+            VlmTriggerDecision.SKIP_COMBAT -> {
+                publishState(
+                    state = MonitorState.SCANNING,
+                    customStatusText = getString(R.string.vlm_status_combat_skip),
+                    heartbeatCount = heartbeatCounter,
+                )
+                delay(VLM_POLL_INTERVAL_MS)
+                return
+            }
+            VlmTriggerDecision.WAIT_STABILIZING,
+            VlmTriggerDecision.WAIT_COOLDOWN -> {
+                publishState(
+                    state = MonitorState.SCANNING,
+                    customStatusText = lastVlmStatusHint ?: getString(R.string.vlm_status_watching),
+                    heartbeatCount = heartbeatCounter,
+                )
+                delay(VLM_POLL_INTERVAL_MS)
+                return
+            }
+            VlmTriggerDecision.SEND_STABILIZED,
+            VlmTriggerDecision.SEND_SAFETY_RETRY -> Unit
+        }
+
+        publishState(
+            state = MonitorState.SCANNING,
+            customStatusText = getString(R.string.vlm_status_analyzing),
+            heartbeatCount = heartbeatCounter,
+        )
+
+        val response = VlmClient.analyzeScreen(bitmap = frameBitmap, config = vlmConfig)
+        val completedAt = System.currentTimeMillis()
+
+        when (response) {
+            is VlmResponse.Click -> {
+                vlmTriggerTracker.markRequestCompleted(completedAt)
+                val realX = (response.normX.coerceIn(0, 1000) / 1000f) * realScreenWidth.coerceAtLeast(1)
+                val realY = (response.normY.coerceIn(0, 1000) / 1000f) * realScreenHeight.coerceAtLeast(1)
+                val vlmLabel = getString(R.string.vlm_status_click_reason, response.reason)
+                lastVlmStatusHint = vlmLabel
+
+                val accessibilityService = SmartClickAccessibilityService.instance
+                if (accessibilityService == null) {
+                    publishState(
+                        state = MonitorState.ERROR,
+                        lastRuleName = vlmLabel,
+                        lastMatchedAction = response.reason,
+                        errorMessage = getString(R.string.overlay_toast_accessibility_missing),
+                        heartbeatCount = heartbeatCounter,
+                    )
+                    delay(ERROR_RECOVERY_DELAY_MS)
+                    return
+                }
+
+                publishState(
+                    state = MonitorState.CLICKED,
+                    lastRuleName = vlmLabel,
+                    lastMatchedAction = response.reason,
+                    lastClickX = realX.toInt(),
+                    lastClickY = realY.toInt(),
+                    cooldownMs = VlmTriggerTracker.MIN_REQUEST_INTERVAL_MS,
+                    customStatusText = vlmLabel,
+                    heartbeatCount = heartbeatCounter,
+                )
+
+                val overlayScreenBounds =
+                    withContext(Dispatchers.Main.immediate) {
+                        overlayManager?.getOverlayScreenBounds()
+                    }
+                val needsTemporaryHide =
+                    overlayScreenBounds?.contains(realX.toInt(), realY.toInt()) == true
+                val dispatched =
+                    if (needsTemporaryHide) {
+                        withContext(Dispatchers.Main.immediate) {
+                            overlayManager?.setTemporarilyHidden(true)
+                        }
+                        try {
+                            delay(OVERLAY_TAP_CLEAR_DELAY_MS)
+                            accessibilityService.performSmartClickAsync(realX, realY)
+                        } finally {
+                            withContext(Dispatchers.Main.immediate) {
+                                overlayManager?.setTemporarilyHidden(false)
+                            }
+                        }
+                    } else {
+                        accessibilityService.performSmartClickAsync(realX, realY)
+                    }
+
+                if (!dispatched) {
+                    publishState(
+                        state = MonitorState.ERROR,
+                        lastRuleName = vlmLabel,
+                        lastMatchedAction = response.reason,
+                        errorMessage = getString(R.string.monitor_error_gesture_failed),
+                        heartbeatCount = heartbeatCounter,
+                    )
+                    delay(ERROR_RECOVERY_DELAY_MS)
+                    return
+                }
+
+                publishState(
+                    state = MonitorState.COOLDOWN,
+                    lastRuleName = vlmLabel,
+                    lastMatchedAction = response.reason,
+                    lastClickX = realX.toInt(),
+                    lastClickY = realY.toInt(),
+                    cooldownMs = VlmTriggerTracker.MIN_REQUEST_INTERVAL_MS,
+                    customStatusText = vlmLabel,
+                    heartbeatCount = heartbeatCounter,
+                )
+                delay(VLM_POLL_INTERVAL_MS)
+            }
+            is VlmResponse.Wait -> {
+                vlmTriggerTracker.markRequestCompleted(completedAt)
+                val waitLabel = getString(R.string.vlm_status_wait_reason, response.reason)
+                lastVlmStatusHint = waitLabel
+                publishState(
+                    state = MonitorState.SCANNING,
+                    lastRuleName = waitLabel,
+                    customStatusText = waitLabel,
+                    heartbeatCount = heartbeatCounter,
+                )
+                delay(VLM_POLL_INTERVAL_MS)
+            }
+            is VlmResponse.Error -> {
+                vlmTriggerTracker.markRequestCompleted(completedAt)
+                if (response.code == VlmClient.HTTP_TOO_MANY_REQUESTS) {
+                    vlmRateLimitUntilMs = completedAt + VLM_RATE_LIMIT_PAUSE_MS
+                    val rateLimitText = getString(R.string.vlm_status_rate_limit)
+                    lastVlmStatusHint = rateLimitText
+                    publishState(
+                        state = MonitorState.COOLDOWN,
+                        cooldownMs = VLM_RATE_LIMIT_PAUSE_MS,
+                        customStatusText = rateLimitText,
+                        heartbeatCount = heartbeatCounter,
+                    )
+                    delay(VLM_POLL_INTERVAL_MS)
+                } else {
+                    val shortErr =
+                        if (response.code > 0) {
+                            "VLM (${response.code}): ${response.message.take(28)}"
+                        } else {
+                            "VLM: ${response.message.take(34)}"
+                        }
+                    publishState(
+                        state = MonitorState.ERROR,
+                        errorMessage = shortErr,
+                        heartbeatCount = heartbeatCounter,
+                    )
+                    delay(ERROR_RECOVERY_DELAY_MS)
+                }
+            }
+        }
     }
 
     /**
@@ -1092,6 +1325,7 @@ class ScreenMonitorService : Service() {
         cooldownMs: Long = if (state == MonitorState.COOLDOWN) _statusInfo.value.cooldownMs else 0L,
         errorMessage: String? = null,
         heartbeatCount: Long = heartbeatCounter,
+        customStatusText: String? = null,
     ) {
         val prev = _statusInfo.value
         val notificationRelevantChange =
@@ -1112,6 +1346,7 @@ class ScreenMonitorService : Service() {
                 cooldownMs = cooldownMs,
                 errorMessage = errorMessage,
                 heartbeatCount = heartbeatCount,
+                customStatusText = customStatusText,
             )
         if (notificationRelevantChange) {
             mainHandler.post {
@@ -1238,7 +1473,11 @@ class ScreenMonitorService : Service() {
         ruleLastTriggeredAt.clear()
         lastGateTriggeredAt = 0L
         heartbeatCounter = 0L
+        vlmRateLimitUntilMs = 0L
+        lastVlmStatusHint = null
+        wasVlmModeActive = false
         stabilityTracker.reset()
+        vlmTriggerTracker.reset()
         overlayManager?.destroy()
         overlayManager = null
         runCatching { visionEngine?.close() }
@@ -1261,6 +1500,8 @@ class ScreenMonitorService : Service() {
         private const val IMAGE_READER_MAX_IMAGES = 3
         private const val GATE_CONFIRM_INTERVAL_MS = 120L
         private const val SCAN_LOOP_INTERVAL_MS = 200L
+        private const val VLM_POLL_INTERVAL_MS = 300L
+        private const val VLM_RATE_LIMIT_PAUSE_MS = 10_000L
         private const val ERROR_RECOVERY_DELAY_MS = 500L
         private const val PAUSED_POLL_INTERVAL_MS = 350L
         private const val OVERLAY_CAPTURE_HIDE_DELAY_MS = 120L

@@ -271,6 +271,23 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         },
+                        onToggleUseVlm = viewModel::setUseVlmMode,
+                        onVlmProviderChange = viewModel::setVlmProvider,
+                        onVlmApiKeyChange = viewModel::setVlmApiKey,
+                        onVlmModelNameChange = viewModel::setVlmModelName,
+                        onVlmSelectModelPreset = viewModel::selectVlmModelPreset,
+                        onVlmEndpointChange = viewModel::setVlmCustomEndpoint,
+                        onVlmSystemPromptChange = viewModel::setVlmSystemPrompt,
+                        onVlmResetPrompt = {
+                            viewModel.resetVlmSystemPrompt()
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    message = getString(R.string.vlm_prompt_reset_snackbar),
+                                    duration = SnackbarDuration.Short,
+                                )
+                            }
+                        },
+                        onVlmTestConnection = viewModel::testVlmConnection,
                     )
                 }
             }

@@ -171,4 +171,33 @@
     <string name="snackbar_gate_zones_reset">Рамки врат сброшены к стандартным (выше чата)</string>
     <string name="gate_card_decrease_cooldown_cd">Уменьшить задержку врат</string>
     <string name="gate_card_increase_cooldown_cd">Увеличить задержку врат</string>
+
+    <!-- VLM Cloud AI Mode -->
+    <string name="vlm_card_title">Управление нейросетью (VLM)</string>
+    <string name="vlm_mode_vlm_label">Режим VLM (Нейросеть)</string>
+    <string name="vlm_mode_local_label">Локальный режим</string>
+    <string name="vlm_mode_local_hint">Используется локальный детектор врат, шаблоны PNG и офлайн-OCR.</string>
+    <string name="vlm_provider_label">Провайдер API</string>
+    <string name="vlm_provider_gemini">Gemini</string>
+    <string name="vlm_provider_openai">OpenAI / OpenRouter</string>
+    <string name="vlm_api_key_label">API-ключ</string>
+    <string name="vlm_api_key_placeholder">Вставьте ключ Gemini или OpenRouter</string>
+    <string name="vlm_api_key_toggle_cd">Показать или скрыть API-ключ</string>
+    <string name="vlm_model_label">Модель VLM</string>
+    <string name="vlm_model_presets_label">Быстрые пресеты</string>
+    <string name="vlm_endpoint_label">Endpoint URL</string>
+    <string name="vlm_prompt_label">Системный промт (инструкция)</string>
+    <string name="vlm_action_reset_prompt">Сбросить промт</string>
+    <string name="vlm_action_test">Тест запроса VLM</string>
+    <string name="vlm_test_running">Проверка подключения…</string>
+    <string name="vlm_test_success">API подключён</string>
+    <string name="vlm_test_missing_key">Сначала укажите API-ключ</string>
+    <string name="vlm_status_no_key">VLM: Укажите API-ключ</string>
+    <string name="vlm_status_rate_limit">VLM: Лимит API (пауза 10с)</string>
+    <string name="vlm_status_analyzing">VLM: Анализ экрана…</string>
+    <string name="vlm_status_watching">VLM: Наблюдение</string>
+    <string name="vlm_status_combat_skip">VLM: Бой (ждём паузу)</string>
+    <string name="vlm_status_wait_reason">VLM: %1$s</string>
+    <string name="vlm_status_click_reason">VLM: %1$s</string>
+    <string name="vlm_prompt_reset_snackbar">Промт сброшен к стандартному</string>
 </resources>

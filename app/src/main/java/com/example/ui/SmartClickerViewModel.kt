@@ -19,6 +19,10 @@ import com.example.util.PermissionHelper
 import com.example.vision.GateConfig
 import com.example.vision.TessDataManager
 import com.example.vision.TessDataState
+import com.example.vlm.VlmClient
+import com.example.vlm.VlmConfig
+import com.example.vlm.VlmConfigRepository
+import com.example.vlm.VlmTestResult
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -72,6 +76,8 @@ data class SmartClickerUiState(
     val update: UpdateUiState = UpdateUiState(),
     val tessDataState: TessDataState = TessDataState.Checking,
     val gateConfig: GateConfig = GateConfig(),
+    val vlmConfig: VlmConfig = VlmConfig(),
+    val vlmTestState: VlmTestUiState = VlmTestUiState.Idle,
 ) {
     val enabledRulesCount: Int
         get() = rules.count { it.isEnabled }
@@ -90,9 +96,11 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
 
     private val repository = RuleRepository.getInstance(application)
     private val gateConfigRepository = GateConfigRepository.getInstance(application)
+    private val vlmConfigRepository = VlmConfigRepository.getInstance(application)
     private val permissionStatus = MutableStateFlow(readPermissions())
     private val addDialogVisible = MutableStateFlow(false)
     private val updateState = MutableStateFlow(UpdateUiState())
+    private val vlmTestState = MutableStateFlow<VlmTestUiState>(VlmTestUiState.Idle)
 
     private val _updateEvents = MutableSharedFlow<UpdateFeedbackEvent>(extraBufferCapacity = 4)
     val updateEvents: SharedFlow<UpdateFeedbackEvent> = _updateEvents.asSharedFlow()
@@ -100,6 +108,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var tessDownloadJob: Job? = null
+    private var vlmTestJob: Job? = null
     private var pendingInstallApk: File? = null
 
     init {
@@ -133,12 +142,19 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
             )
         }
 
+    private val vlmCombinedFlow =
+        combine(vlmConfigRepository.config, vlmTestState) { vlmCfg, testSt ->
+            vlmCfg to testSt
+        }
+
     private val auxiliaryStateFlow =
-        combine(updateState, TessDataManager.state, gateConfigRepository.config) {
-            update,
-            tess,
-            gateCfg ->
-            Triple(update, tess, gateCfg)
+        combine(
+            updateState,
+            TessDataManager.state,
+            gateConfigRepository.config,
+            vlmCombinedFlow,
+        ) { update, tess, gateCfg, vlmPair ->
+            Quadruple(update, tess, gateCfg, vlmPair)
         }
 
     val uiState: StateFlow<SmartClickerUiState> =
@@ -148,7 +164,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
             addDialogVisible,
             serviceSnapshotFlow,
             auxiliaryStateFlow,
-        ) { perms, rules, dialogVisible, runtime, (update, tessState, gateCfg) ->
+        ) { perms, rules, dialogVisible, runtime, aux ->
             val effectivePermissions =
                 perms.copy(
                     hasAccessibilityPermission =
@@ -163,9 +179,11 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                 monitorStatusInfo = runtime.statusInfo,
                 isAddDialogVisible = dialogVisible,
                 lastGesture = runtime.lastGesture,
-                update = update,
-                tessDataState = tessState,
-                gateConfig = gateCfg,
+                update = aux.first,
+                tessDataState = aux.second,
+                gateConfig = aux.third,
+                vlmConfig = aux.fourth.first,
+                vlmTestState = aux.fourth.second,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -176,6 +194,8 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                     rules = repository.getRules(),
                     tessDataState = TessDataManager.state.value,
                     gateConfig = gateConfigRepository.getConfig(),
+                    vlmConfig = vlmConfigRepository.getConfig(),
+                    vlmTestState = vlmTestState.value,
                 ),
         )
 
@@ -244,6 +264,75 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
 
     fun resetGateZones() {
         gateConfigRepository.resetZonesToDefault()
+    }
+
+    fun setUseVlmMode(enabled: Boolean) {
+        vlmConfigRepository.setUseVlmMode(enabled)
+    }
+
+    fun setVlmProvider(provider: String) {
+        vlmConfigRepository.setProvider(provider)
+        vlmTestState.value = VlmTestUiState.Idle
+    }
+
+    fun setVlmApiKey(apiKey: String) {
+        vlmConfigRepository.setApiKey(apiKey)
+        if (vlmTestState.value !is VlmTestUiState.Testing) {
+            vlmTestState.value = VlmTestUiState.Idle
+        }
+    }
+
+    fun setVlmModelName(modelName: String) {
+        vlmConfigRepository.setModelName(modelName)
+        if (vlmTestState.value !is VlmTestUiState.Testing) {
+            vlmTestState.value = VlmTestUiState.Idle
+        }
+    }
+
+    fun selectVlmModelPreset(presetModel: String) {
+        vlmConfigRepository.selectModelPreset(presetModel)
+        if (vlmTestState.value !is VlmTestUiState.Testing) {
+            vlmTestState.value = VlmTestUiState.Idle
+        }
+    }
+
+    fun setVlmCustomEndpoint(endpoint: String) {
+        vlmConfigRepository.setCustomEndpoint(endpoint)
+        if (vlmTestState.value !is VlmTestUiState.Testing) {
+            vlmTestState.value = VlmTestUiState.Idle
+        }
+    }
+
+    fun setVlmSystemPrompt(prompt: String) {
+        vlmConfigRepository.setSystemPrompt(prompt)
+    }
+
+    fun resetVlmSystemPrompt() {
+        vlmConfigRepository.resetSystemPrompt()
+    }
+
+    fun testVlmConnection() {
+        if (vlmTestState.value is VlmTestUiState.Testing) return
+        val config = vlmConfigRepository.getConfig()
+        vlmTestJob?.cancel()
+        vlmTestJob =
+            viewModelScope.launch {
+                vlmTestState.value = VlmTestUiState.Testing
+                when (val result = VlmClient.testConnection(config)) {
+                    is VlmTestResult.Success -> {
+                        vlmTestState.value = VlmTestUiState.Success(result.message)
+                    }
+                    is VlmTestResult.Failure -> {
+                        val msg =
+                            if (result.code > 0) {
+                                "Ошибка ${result.code}: ${result.message}"
+                            } else {
+                                result.message
+                            }
+                        vlmTestState.value = VlmTestUiState.Error(msg)
+                    }
+                }
+            }
     }
 
     fun checkForUpdates(isManual: Boolean) {
