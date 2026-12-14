@@ -2,6 +2,8 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -40,6 +42,7 @@ import com.example.ui.UpdateFeedbackEvent
 import com.example.ui.theme.SmartClickerTheme
 import com.example.update.AppUpdater
 import com.example.util.PermissionHelper
+import com.example.vlm.VlmLogger
 import java.io.File
 import kotlinx.coroutines.launch
 
@@ -49,6 +52,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VlmLogger.init(applicationContext)
         enableEdgeToEdge()
 
         setContent {
@@ -289,6 +293,23 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onVlmTestConnection = viewModel::testVlmConnection,
+                        onCopyVlmLogs = {
+                            val text = VlmLogger.exportAsText()
+                            if (text.isNotEmpty()) {
+                                val clipboard =
+                                    getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                clipboard?.setPrimaryClip(
+                                    ClipData.newPlainText("VisionClick VLM Log", text)
+                                )
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        message = getString(R.string.toast_log_copied),
+                                        duration = SnackbarDuration.Short,
+                                    )
+                                }
+                            }
+                        },
+                        onClearVlmLogs = viewModel::clearVlmLogs,
                     )
                 }
             }

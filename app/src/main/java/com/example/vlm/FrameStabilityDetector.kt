@@ -8,6 +8,9 @@ import kotlin.math.abs
  * Decision produced by [VlmTriggerTracker] on each 300 ms VLM scan poll.
  */
 enum class VlmTriggerDecision {
+    /** Two yellow gate arrows ▼ detected in central band — dispatch immediately without waiting! */
+    SEND_INSTANT_ARROWS,
+
     /** Screen is changing actively (e.g. battle animations) — skip API request. */
     SKIP_COMBAT,
 
@@ -17,7 +20,7 @@ enum class VlmTriggerDecision {
     /** Screen is stable and minimum cooldown elapsed — send screenshot to VLM now. */
     SEND_STABILIZED,
 
-    /** Screen remained unchanged for > 5000 ms after last action — send safety retry. */
+    /** Screen remained unchanged after last action — send safety/WAIT retry. */
     SEND_SAFETY_RETRY,
 
     /** Waiting for either minimum interval (2500 ms) or safety retry timeout (5000 ms). */
@@ -25,11 +28,8 @@ enum class VlmTriggerDecision {
 }
 
 /**
- * Lightweight 32x64 grid pixel-diff calculator and smart anti-spam VLM request scheduler.
- *
- * Sends frames only when:
- *  a) screen stabilized (diff < 3.5% for 2 consecutive checks) AND >= 2500 ms passed since last request;
- *  b) OR screen stayed unchanged for >= 5000 ms after the last action (safety retry if a click was dropped).
+ * Lightweight 32x64 grid pixel-diff calculator, instant yellow gate-arrow ▼ pre-detector,
+ * chat-band exclusion mask (Y 53%..61%), and smart anti-spam VLM request scheduler.
  */
 class VlmTriggerTracker(
     private val stableDiffThreshold: Float = STABLE_DIFF_THRESHOLD,
@@ -53,13 +53,28 @@ class VlmTriggerTracker(
     }
 
     /**
-     * Evaluates a newly captured [bitmap] at timestamp [nowMs] and returns whether a VLM request
-     * should be dispatched along with the computed grid pixel diff ratio (`0f..1f`).
+     * Evaluates a newly captured [bitmap] at timestamp [nowMs]:
+     * 1) Checks the central gate-arrow band (Y 28%..42%, X 15%..85%) for >= 25 bright yellow ▼
+     *    pixels on both left and right halves -> returns [VlmTriggerDecision.SEND_INSTANT_ARROWS]
+     *    immediately (skipping 2-frame stabilization wait).
+     * 2) Otherwise evaluates stability over the 32x64 grid excluding the chat band (Y 53%..61%)
+     *    using a 6.0% difference threshold.
      */
     fun evaluateBitmap(bitmap: Bitmap, nowMs: Long): Pair<VlmTriggerDecision, Float> {
         val currentGrid = sampleFrameGrid(bitmap)
         val prev = previousGrid
         previousGrid = currentGrid
+
+        val elapsedSinceRequest =
+            if (lastRequestAtMs == 0L) Long.MAX_VALUE else (nowMs - lastRequestAtMs)
+
+        if (detectYellowGateArrows(bitmap)) {
+            return if (elapsedSinceRequest >= minRequestIntervalMs) {
+                VlmTriggerDecision.SEND_INSTANT_ARROWS to 0f
+            } else {
+                VlmTriggerDecision.WAIT_COOLDOWN to 0f
+            }
+        }
 
         if (prev == null || prev.size != currentGrid.size) {
             consecutiveStableChecks = 0
@@ -114,26 +129,106 @@ class VlmTriggerTracker(
     companion object {
         const val GRID_COLS = 32
         const val GRID_ROWS = 64
-        const val STABLE_DIFF_THRESHOLD = 0.035f
+        const val STABLE_DIFF_THRESHOLD = 0.060f
         const val REQUIRED_STABLE_CHECKS = 2
         const val MIN_REQUEST_INTERVAL_MS = 2_500L
         const val WAIT_STATIC_RETRY_MS = 2_500L
         const val STATIC_SAFETY_RETRY_MS = 5_000L
 
+        // Excluded chat banner vertical range (Y 53%..61%)
+        const val CHAT_BAND_TOP_FRACTION = 0.53f
+        const val CHAT_BAND_BOTTOM_FRACTION = 0.61f
+
+        // Yellow gate-arrow ▼ detection strip (Y 28%..42%, X 15%..85%)
+        const val ARROW_BAND_TOP_FRACTION = 0.28f
+        const val ARROW_BAND_BOTTOM_FRACTION = 0.42f
+        const val ARROW_BAND_LEFT_FRACTION = 0.15f
+        const val ARROW_BAND_RIGHT_FRACTION = 0.85f
+        const val ARROW_HUE_MIN = 42f
+        const val ARROW_HUE_MAX = 60f
+        const val ARROW_SAT_MIN = 0.65f
+        const val ARROW_VAL_MIN = 0.80f
+        const val ARROW_MIN_PIXELS_PER_SIDE = 25
+
         /**
-         * Samples a [GRID_COLS] x [GRID_ROWS] (32x64) RGB pixel grid from [bitmap] in < 1 ms.
+         * Scans the central gate-arrow strip (Y 28%..42%, X 15%..85%) for bright yellow ▼
+         * indicator pixels (Hue 42..60, Sat >= 0.65, Val >= 0.80).
+         * Returns `true` when >= 25 qualifying yellow pixels exist in BOTH left and right halves.
+         */
+        fun detectYellowGateArrows(bitmap: Bitmap): Boolean {
+            val width = bitmap.width
+            val height = bitmap.height
+            if (width < 20 || height < 20) return false
+
+            val leftX = (width * ARROW_BAND_LEFT_FRACTION).toInt().coerceIn(0, width - 1)
+            val rightX = (width * ARROW_BAND_RIGHT_FRACTION).toInt().coerceIn(leftX + 1, width)
+            val midX = (width * 0.50f).toInt().coerceIn(leftX, rightX)
+            val topY = (height * ARROW_BAND_TOP_FRACTION).toInt().coerceIn(0, height - 1)
+            val bottomY = (height * ARROW_BAND_BOTTOM_FRACTION).toInt().coerceIn(topY + 1, height)
+            val bandW = rightX - leftX
+            if (bandW <= 1) return false
+
+            val rowPixels = IntArray(bandW)
+            val hsv = FloatArray(3)
+            var leftYellowCount = 0
+            var rightYellowCount = 0
+            val midOffset = midX - leftX
+
+            for (y in topY until bottomY) {
+                bitmap.getPixels(rowPixels, 0, bandW, leftX, y, bandW, 1)
+                for (i in 0 until bandW) {
+                    val isLeft = i < midOffset
+                    if (isLeft && leftYellowCount >= ARROW_MIN_PIXELS_PER_SIDE) continue
+                    if (!isLeft && rightYellowCount >= ARROW_MIN_PIXELS_PER_SIDE) continue
+
+                    val px = rowPixels[i]
+                    val r = Color.red(px)
+                    val g = Color.green(px)
+                    val b = Color.blue(px)
+                    // Fast mathematical pre-filter for Val >= 0.80, Sat >= 0.65, Hue 42..60
+                    if (r < 204 || g < 90 || b > 90) continue
+
+                    Color.RGBToHSV(r, g, b, hsv)
+                    if (
+                        hsv[0] in ARROW_HUE_MIN..ARROW_HUE_MAX &&
+                            hsv[1] >= ARROW_SAT_MIN &&
+                            hsv[2] >= ARROW_VAL_MIN
+                    ) {
+                        if (isLeft) leftYellowCount++ else rightYellowCount++
+                        if (
+                            leftYellowCount >= ARROW_MIN_PIXELS_PER_SIDE &&
+                                rightYellowCount >= ARROW_MIN_PIXELS_PER_SIDE
+                        ) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        /**
+         * Samples a [GRID_COLS] x [GRID_ROWS] (32x64) RGB pixel grid from [bitmap],
+         * excluding the chat banner rows (Y 53%..61%) so chat updates never break stability.
          */
         fun sampleFrameGrid(bitmap: Bitmap): IntArray {
             val width = bitmap.width
             val height = bitmap.height
             if (width <= 0 || height <= 0) return IntArray(0)
 
-            val grid = IntArray(GRID_COLS * GRID_ROWS)
-            val rowPixels = IntArray(width)
+            val includedRows = ArrayList<Int>(GRID_ROWS)
             for (gy in 0 until GRID_ROWS) {
+                val relY = (gy + 0.5f) / GRID_ROWS
+                if (relY in CHAT_BAND_TOP_FRACTION..CHAT_BAND_BOTTOM_FRACTION) continue
+                includedRows.add(gy)
+            }
+
+            val grid = IntArray(GRID_COLS * includedRows.size)
+            val rowPixels = IntArray(width)
+            includedRows.forEachIndexed { rowIdx, gy ->
                 val sy = (((gy + 0.5f) / GRID_ROWS) * height).toInt().coerceIn(0, height - 1)
                 bitmap.getPixels(rowPixels, 0, width, 0, sy, width, 1)
-                val rowOffset = gy * GRID_COLS
+                val rowOffset = rowIdx * GRID_COLS
                 for (gx in 0 until GRID_COLS) {
                     val sx = (((gx + 0.5f) / GRID_COLS) * width).toInt().coerceIn(0, width - 1)
                     grid[rowOffset + gx] = rowPixels[sx]

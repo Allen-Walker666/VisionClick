@@ -131,6 +131,8 @@ fun SmartClickerScreen(
     onVlmSystemPromptChange: (String) -> Unit,
     onVlmResetPrompt: () -> Unit,
     onVlmTestConnection: () -> Unit,
+    onCopyVlmLogs: () -> Unit,
+    onClearVlmLogs: () -> Unit,
 ) {
     var editingRule by remember { mutableStateOf<ClickRule?>(null) }
     val bgGlowPrimary = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
@@ -238,6 +240,14 @@ fun SmartClickerScreen(
                             onDelete = { onDeleteRule(rule) },
                         )
                     }
+                }
+
+                item(key = "vlm_log_section") {
+                    VlmLogCard(
+                        logs = uiState.vlmLogs,
+                        onCopyLogs = onCopyVlmLogs,
+                        onClearLogs = onClearVlmLogs,
+                    )
                 }
 
                 item(key = "bottom_spacer") {

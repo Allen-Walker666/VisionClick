@@ -55,22 +55,23 @@ sealed class VlmModelsFetchResult {
 
 /**
  * Zero-dependency HTTP client for Gemini and OpenAI-compatible VLM endpoints
- * built on [HttpURLConnection] and [org.json].
+ * built on [HttpURLConnection] and [org.json], with per-phase timing and [VlmLogger] telemetry.
  */
 object VlmClient {
 
     private const val TAG = "VlmClient"
-    const val TARGET_IMAGE_WIDTH_PX = 768
-    const val JPEG_QUALITY = 85
-    const val CONNECT_TIMEOUT_MS = 5_000
-    const val READ_TIMEOUT_MS = 7_000
+    const val TARGET_IMAGE_WIDTH_PX = 640
+    const val JPEG_QUALITY = 75
+    const val CONNECT_TIMEOUT_MS = 4_000
+    const val READ_TIMEOUT_MS = 5_500
+    const val HTTP_BAD_REQUEST = 400
     const val HTTP_TOO_MANY_REQUESTS = 429
-    const val HTTP_NOT_FOUND = 404
     const val HTTP_SERVICE_UNAVAILABLE = 503
     const val ERROR_CODE_TIMEOUT = -10
     const val FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_35_FLASH_LITE
-    const val SECONDARY_FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_4_HYDROGEN
+    const val FALLBACK_FOR_LITE_MODEL_NAME = "gemini-3.5-flash"
     private const val MAX_REASON_LENGTH = 40
+    private const val MAX_ERROR_BODY_LOG_CHARS = 120
     private const val DEFAULT_LEFT_GATE_NORM_X = 295
     private const val DEFAULT_RIGHT_GATE_NORM_X = 705
     private const val DEFAULT_GATE_NORM_Y = 435
@@ -87,16 +88,17 @@ object VlmClient {
         """.trimIndent()
 
     /**
-     * Scales [bitmap] down to [TARGET_IMAGE_WIDTH_PX] (768 px) preserving aspect ratio, compresses
-     * to JPEG (quality 85) in Base64, and queries the configured VLM endpoint on [Dispatchers.IO].
+     * Scales [bitmap] down to [TARGET_IMAGE_WIDTH_PX] (640 px) preserving aspect ratio, compresses
+     * to JPEG (quality 75) in Base64, logs per-phase timings to [VlmLogger], and queries the
+     * configured VLM endpoint on [Dispatchers.IO].
      *
-     * On HTTP 503, HTTP 429, or [SocketTimeoutException] with a non-fallback Gemini model,
-     * transparently retries once against [FALLBACK_MODEL_NAME] (`gemini-3.5-flash-lite`)
-     * within the same call without stopping the autoclicker.
+     * On HTTP 429, 503, 400, or [SocketTimeoutException], performs one automatic fallback retry
+     * to `gemini-3.5-flash-lite` (or `gemini-3.5-flash` if the primary model was a `-lite` model).
      */
     suspend fun analyzeScreen(
         bitmap: Bitmap,
         config: VlmConfig,
+        onPhaseUpdate: ((String) -> Unit)? = null,
     ): VlmResponse =
         withContext(Dispatchers.IO) {
             val apiKey = config.apiKey.trim()
@@ -104,43 +106,45 @@ object VlmClient {
                 return@withContext VlmResponse.Error(code = 0, message = "Укажите API-ключ")
             }
 
-            val base64Jpeg =
+            val prepStartMs = System.currentTimeMillis()
+            val encoded =
                 try {
-                    encodeBitmapToJpegBase64(bitmap)
+                    encodeBitmapToJpegWithStats(bitmap)
                 } catch (ex: Exception) {
                     Log.e(TAG, "Failed to encode screenshot for VLM", ex)
+                    VlmLogger.error("PREP: ошибка сжатия кадра (${ex.javaClass.simpleName})")
                     return@withContext VlmResponse.Error(
                         code = -1,
                         message = "Ошибка сжатия кадра",
                     )
                 }
+            val prepMs = (System.currentTimeMillis() - prepStartMs).coerceAtLeast(0L)
+            val sizeKb = ((encoded.byteCount + 512) / 1024).coerceAtLeast(1)
+            VlmLogger.info("PREP: сжато до ${TARGET_IMAGE_WIDTH_PX}px за ${prepMs}мс, вес $sizeKb КБ")
 
-            val primaryResponse = executeAnalyzeAttempt(config, apiKey, base64Jpeg)
+            val primaryResponse =
+                executeAnalyzeAttempt(
+                    config = config,
+                    apiKey = apiKey,
+                    base64Jpeg = encoded.base64,
+                    onPhaseUpdate = onPhaseUpdate,
+                )
+
             if (
                 primaryResponse is VlmResponse.Error &&
-                    isTransientFallbackError(primaryResponse.code)
+                    isFallbackError(primaryResponse.code)
             ) {
-                var lastResponse: VlmResponse = primaryResponse
-                val fallbacks = fallbackModelsFor(config)
-                for (fallbackModel in fallbacks) {
-                    Log.w(
-                        TAG,
-                        "Model failed (code=${(lastResponse as? VlmResponse.Error)?.code}); falling back to $fallbackModel",
-                    )
+                val fallbackModel = fallbackModelFor(config)
+                if (fallbackModel != null) {
+                    VlmLogger.warn("WARN: резервный переход -> $fallbackModel")
                     val fallbackConfig = config.copy(modelName = fallbackModel)
-                    val attempt = executeAnalyzeAttempt(fallbackConfig, apiKey, base64Jpeg)
-                    if (attempt !is VlmResponse.Error) {
-                        return@withContext attempt
-                    }
-                    lastResponse = attempt
-                    if (
-                        !isTransientFallbackError(attempt.code) &&
-                            attempt.code != HTTP_NOT_FOUND
-                    ) {
-                        return@withContext attempt
-                    }
+                    return@withContext executeAnalyzeAttempt(
+                        config = fallbackConfig,
+                        apiKey = apiKey,
+                        base64Jpeg = encoded.base64,
+                        onPhaseUpdate = onPhaseUpdate,
+                    )
                 }
-                return@withContext lastResponse
             }
             primaryResponse
         }
@@ -208,16 +212,23 @@ object VlmClient {
         }
 
     /**
-     * Scales [bitmap] down to width [TARGET_IMAGE_WIDTH_PX] (768 px, preserving aspect ratio) and
-     * compresses to Base64 JPEG with quality [JPEG_QUALITY] (85). Never recycles caller's [bitmap].
+     * Scales [bitmap] down to width [TARGET_IMAGE_WIDTH_PX] (640 px, preserving aspect ratio) and
+     * compresses to Base64 JPEG with quality [JPEG_QUALITY] (75). Never recycles caller's [bitmap].
      */
-    fun encodeBitmapToJpegBase64(bitmap: Bitmap): String {
+    fun encodeBitmapToJpegBase64(bitmap: Bitmap): String =
+        encodeBitmapToJpegWithStats(bitmap).base64
+
+    private fun encodeBitmapToJpegWithStats(bitmap: Bitmap): EncodedScreenshot {
         val scaled = scaleBitmapForVlm(bitmap, TARGET_IMAGE_WIDTH_PX)
         val shouldRecycleScaled = scaled !== bitmap
         return try {
             val output = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
-            Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+            val bytes = output.toByteArray()
+            EncodedScreenshot(
+                base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+                byteCount = bytes.size,
+            )
         } finally {
             if (shouldRecycleScaled && !scaled.isRecycled) {
                 scaled.recycle()
@@ -225,21 +236,37 @@ object VlmClient {
         }
     }
 
-    internal fun isTransientFallbackError(errorCode: Int): Boolean =
-        errorCode == HTTP_SERVICE_UNAVAILABLE ||
-            errorCode == HTTP_TOO_MANY_REQUESTS ||
+    internal fun isFallbackError(errorCode: Int): Boolean =
+        errorCode == HTTP_TOO_MANY_REQUESTS ||
+            errorCode == HTTP_SERVICE_UNAVAILABLE ||
+            errorCode == HTTP_BAD_REQUEST ||
             errorCode == ERROR_CODE_TIMEOUT
 
-    internal fun fallbackModelsFor(config: VlmConfig): List<String> {
-        if (!config.isGemini) return emptyList()
+    /**
+     * Returns the single automatic fallback Gemini model for [config]:
+     * - `gemini-3.5-flash` when the primary model contains `"lite"`
+     * - `gemini-3.5-flash-lite` for all other Gemini models
+     * - `null` for non-Gemini providers
+     */
+    internal fun fallbackModelFor(config: VlmConfig): String? {
+        if (!config.isGemini) return null
         val normalizedPrimary = config.effectiveModelName.removePrefix("models/")
-        return listOf(FALLBACK_MODEL_NAME, SECONDARY_FALLBACK_MODEL_NAME)
-            .filterNot { it.equals(normalizedPrimary, ignoreCase = true) }
+        val target =
+            if (normalizedPrimary.contains("lite", ignoreCase = true)) {
+                FALLBACK_FOR_LITE_MODEL_NAME
+            } else {
+                FALLBACK_MODEL_NAME
+            }
+        return target.takeUnless { it.equals(normalizedPrimary, ignoreCase = true) }
     }
 
+    /**
+     * Adds `thinkingConfig: { thinkingBudget: 0 }` for all Gemini models whose name does NOT
+     * contain `"lite"` and does NOT contain `"pro"` (including `gemini-4-hydrogen`).
+     */
     internal fun shouldDisableThinkingForModel(modelName: String): Boolean =
-        modelName.contains("flash", ignoreCase = true) &&
-            !modelName.contains("lite", ignoreCase = true)
+        !modelName.contains("lite", ignoreCase = true) &&
+            !modelName.contains("pro", ignoreCase = true)
 
     internal fun scaleBitmapForVlm(bitmap: Bitmap, targetWidth: Int): Bitmap {
         val srcWidth = bitmap.width
@@ -332,8 +359,7 @@ object VlmClient {
                 .put("responseMimeType", "application/json")
                 .put("responseSchema", responseSchema)
 
-        // Disable hidden thinking tokens on Gemini Flash models, EXCEPT flash-lite variants
-        // which do not support thinkingConfig and return HTTP 400 if it is included.
+        // Disable hidden thinking tokens on non-lite, non-pro Gemini models (e.g. gemini-4-hydrogen, flash).
         if (shouldDisableThinkingForModel(modelName)) {
             generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
         }
@@ -432,12 +458,18 @@ object VlmClient {
         }
     }
 
-    internal fun parseGeminiResponseBody(responseBody: String): VlmResponse {
+    internal fun parseGeminiResponseBody(responseBody: String): VlmResponse =
+        parseGeminiResponseWithDetails(responseBody).response
+
+    internal fun parseOpenAiResponseBody(responseBody: String): VlmResponse =
+        parseOpenAiResponseWithDetails(responseBody).response
+
+    private fun parseGeminiResponseWithDetails(responseBody: String): ParsedVlmDecision {
         return try {
             val root = JSONObject(responseBody)
             val candidates = root.optJSONArray("candidates")
             if (candidates == null || candidates.length() == 0) {
-                return VlmResponse.Error(code = -3, message = "Пустой ответ Gemini")
+                return ParsedVlmDecision.error(VlmResponse.Error(code = -3, message = "Пустой ответ Gemini"))
             }
             val content = candidates.optJSONObject(0)?.optJSONObject("content")
             val parts = content?.optJSONArray("parts")
@@ -452,20 +484,24 @@ object VlmClient {
             }
             val rawText = textBuilder.toString().trim()
             if (rawText.isEmpty()) {
-                return VlmResponse.Error(code = -3, message = "Нет текста в ответе Gemini")
+                return ParsedVlmDecision.error(
+                    VlmResponse.Error(code = -3, message = "Нет текста в ответе Gemini")
+                )
             }
-            parseActionJson(rawText)
+            parseActionJsonWithDetails(rawText)
         } catch (ex: Exception) {
-            VlmResponse.Error(code = -3, message = "Ошибка разбора ответа Gemini")
+            ParsedVlmDecision.error(
+                VlmResponse.Error(code = -3, message = "Ошибка разбора ответа Gemini")
+            )
         }
     }
 
-    internal fun parseOpenAiResponseBody(responseBody: String): VlmResponse {
+    private fun parseOpenAiResponseWithDetails(responseBody: String): ParsedVlmDecision {
         return try {
             val root = JSONObject(responseBody)
             val choices = root.optJSONArray("choices")
             if (choices == null || choices.length() == 0) {
-                return VlmResponse.Error(code = -3, message = "Пустой ответ модели")
+                return ParsedVlmDecision.error(VlmResponse.Error(code = -3, message = "Пустой ответ модели"))
             }
             val message = choices.optJSONObject(0)?.optJSONObject("message")
             val rawContent = message?.opt("content")
@@ -485,11 +521,15 @@ object VlmClient {
                 }.trim()
 
             if (rawText.isEmpty()) {
-                return VlmResponse.Error(code = -3, message = "Пустой content в ответе")
+                return ParsedVlmDecision.error(
+                    VlmResponse.Error(code = -3, message = "Пустой content в ответе")
+                )
             }
-            parseActionJson(rawText)
+            parseActionJsonWithDetails(rawText)
         } catch (ex: Exception) {
-            VlmResponse.Error(code = -3, message = "Ошибка разбора ответа API")
+            ParsedVlmDecision.error(
+                VlmResponse.Error(code = -3, message = "Ошибка разбора ответа API")
+            )
         }
     }
 
@@ -498,9 +538,14 @@ object VlmClient {
      * `action`, `x`, `y`, `reason`). Enforces the gate rule even if a model mistakenly emits
      * `WAIT` while `has_gate_arrows == true` and at least one gate rank was recognized.
      */
-    fun parseActionJson(rawText: String): VlmResponse {
+    fun parseActionJson(rawText: String): VlmResponse =
+        parseActionJsonWithDetails(rawText).response
+
+    private fun parseActionJsonWithDetails(rawText: String): ParsedVlmDecision {
         val jsonSubstring = extractJsonObjectString(rawText)
-            ?: return VlmResponse.Error(code = -4, message = "Ответ не содержит JSON")
+            ?: return ParsedVlmDecision.error(
+                VlmResponse.Error(code = -4, message = "Ответ не содержит JSON")
+            )
 
         return try {
             val obj = JSONObject(jsonSubstring)
@@ -517,11 +562,16 @@ object VlmClient {
                 val finalReason =
                     cleanReason.ifBlank {
                         buildGateComparisonReason(leftGate, rightGate) ?: "Клик"
-                    }
-                VlmResponse.Click(
-                    normX = normX,
-                    normY = normY,
-                    reason = finalReason.take(MAX_REASON_LENGTH),
+                    }.take(MAX_REASON_LENGTH)
+                ParsedVlmDecision(
+                    response = VlmResponse.Click(normX = normX, normY = normY, reason = finalReason),
+                    hasGateArrows = hasGateArrows,
+                    leftGate = leftGate,
+                    rightGate = rightGate,
+                    actionName = "CLICK",
+                    x = normX,
+                    y = normY,
+                    reason = finalReason,
                 )
             } else if (hasGateArrows) {
                 val leftRank = gateRank(leftGate)
@@ -536,21 +586,47 @@ object VlmClient {
                         else if (chooseLeft) DEFAULT_LEFT_GATE_NORM_X else DEFAULT_RIGHT_GATE_NORM_X
                     val targetY = if (hasValidCoords) rawY else DEFAULT_GATE_NORM_Y
                     val summary =
-                        buildGateComparisonReason(leftGate, rightGate)
-                            ?: cleanReason.ifBlank { "Выбор врат" }
-                    VlmResponse.Click(
-                        normX = targetX,
-                        normY = targetY,
-                        reason = summary.take(MAX_REASON_LENGTH),
+                        (buildGateComparisonReason(leftGate, rightGate)
+                            ?: cleanReason.ifBlank { "Выбор врат" })
+                            .take(MAX_REASON_LENGTH)
+                    ParsedVlmDecision(
+                        response = VlmResponse.Click(normX = targetX, normY = targetY, reason = summary),
+                        hasGateArrows = true,
+                        leftGate = leftGate,
+                        rightGate = rightGate,
+                        actionName = "CLICK",
+                        x = targetX,
+                        y = targetY,
+                        reason = summary,
                     )
                 } else {
-                    VlmResponse.Wait(reason = cleanReason.ifBlank { "Ожидание" })
+                    val waitReason = cleanReason.ifBlank { "Ожидание" }
+                    ParsedVlmDecision(
+                        response = VlmResponse.Wait(reason = waitReason),
+                        hasGateArrows = true,
+                        leftGate = leftGate,
+                        rightGate = rightGate,
+                        actionName = "WAIT",
+                        x = 0,
+                        y = 0,
+                        reason = waitReason,
+                    )
                 }
             } else {
-                VlmResponse.Wait(reason = cleanReason.ifBlank { "Ожидание" })
+                val waitReason = cleanReason.ifBlank { "Ожидание" }
+                ParsedVlmDecision(
+                    response = VlmResponse.Wait(reason = waitReason),
+                    hasGateArrows = false,
+                    leftGate = leftGate,
+                    rightGate = rightGate,
+                    actionName = "WAIT",
+                    x = 0,
+                    y = 0,
+                    reason = waitReason,
+                )
             }
         } catch (ex: Exception) {
-            VlmResponse.Error(code = -4, message = "Некорректный JSON от VLM")
+            ParsedVlmDecision.error(VlmResponse.Error(code = -4, message = "Некорректный JSON от VLM"))
         }
     }
 
@@ -573,7 +649,12 @@ object VlmClient {
         config: VlmConfig,
         apiKey: String,
         base64Jpeg: String,
+        onPhaseUpdate: ((String) -> Unit)?,
     ): VlmResponse {
+        val modelDisplay = config.effectiveModelName.removePrefix("models/")
+        onPhaseUpdate?.invoke("VLM: Отправка ($modelDisplay)...")
+        VlmLogger.net("NET: запрос -> $modelDisplay")
+
         val requestSpec =
             try {
                 if (config.isGemini) {
@@ -582,14 +663,30 @@ object VlmClient {
                     buildOpenAiAnalyzeRequest(config, apiKey, base64Jpeg)
                 }
             } catch (ex: Exception) {
-                return VlmResponse.Error(
-                    code = -2,
-                    message = ex.message ?: "Неверный URL/конфиг",
-                )
+                val msg = ex.message ?: "Неверный URL/конфиг"
+                VlmLogger.error("NET: ошибка конфига ($modelDisplay): $msg")
+                return VlmResponse.Error(code = -2, message = msg)
             }
 
+        val netStartMs = System.currentTimeMillis()
         val httpResult = executePostJson(requestSpec)
+        val netMs = (System.currentTimeMillis() - netStartMs).coerceAtLeast(0L)
+
         if (!httpResult.isSuccess) {
+            val rawSnippet =
+                httpResult.body
+                    .replace('\n', ' ')
+                    .replace('\r', ' ')
+                    .trim()
+                    .take(MAX_ERROR_BODY_LOG_CHARS)
+                    .ifBlank { httpResult.fallbackError }
+            val codeLabel =
+                if (httpResult.code == ERROR_CODE_TIMEOUT) {
+                    "SocketTimeoutException"
+                } else {
+                    "HTTP ${httpResult.code}"
+                }
+            VlmLogger.error("$codeLabel (${netMs}мс, $modelDisplay): $rawSnippet")
             val parsedErr = extractApiErrorMessage(httpResult.body)
             return VlmResponse.Error(
                 code = httpResult.code,
@@ -597,11 +694,23 @@ object VlmClient {
             )
         }
 
-        return if (config.isGemini) {
-            parseGeminiResponseBody(httpResult.body)
+        val parsed =
+            if (config.isGemini) {
+                parseGeminiResponseWithDetails(httpResult.body)
+            } else {
+                parseOpenAiResponseWithDetails(httpResult.body)
+            }
+
+        if (parsed.response is VlmResponse.Error) {
+            VlmLogger.error(
+                "HTTP 200 (${netMs}мс, $modelDisplay): ${parsed.response.message}"
+            )
         } else {
-            parseOpenAiResponseBody(httpResult.body)
+            VlmLogger.decision(
+                "DECISION (${netMs}мс): arrows=${parsed.hasGateArrows}, L=${parsed.leftGate}, R=${parsed.rightGate} -> ${parsed.actionName} (${parsed.x},${parsed.y}) [${parsed.reason}]"
+            )
         }
+        return parsed.response
     }
 
     private fun gateRank(tier: String): Int =
@@ -871,6 +980,36 @@ object VlmClient {
                 root.optString("message").trim().takeIf { it.isNotBlank() }?.take(80)
             }
         }.getOrNull()
+    }
+
+    private data class EncodedScreenshot(
+        val base64: String,
+        val byteCount: Int,
+    )
+
+    private data class ParsedVlmDecision(
+        val response: VlmResponse,
+        val hasGateArrows: Boolean,
+        val leftGate: String,
+        val rightGate: String,
+        val actionName: String,
+        val x: Int,
+        val y: Int,
+        val reason: String,
+    ) {
+        companion object {
+            fun error(err: VlmResponse.Error): ParsedVlmDecision =
+                ParsedVlmDecision(
+                    response = err,
+                    hasGateArrows = false,
+                    leftGate = "NONE",
+                    rightGate = "NONE",
+                    actionName = "ERROR",
+                    x = 0,
+                    y = 0,
+                    reason = err.message,
+                )
+        }
     }
 
     private data class HttpPostSpec(

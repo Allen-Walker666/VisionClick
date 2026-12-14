@@ -1,6 +1,8 @@
 package com.example.overlay
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -22,11 +24,15 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.example.R
 import com.example.service.MonitorState
 import com.example.service.MonitorStatusInfo
 import com.example.vision.DetectedScreenText
 import com.example.vision.GateConfig
+import com.example.vlm.LogEntry
+import com.example.vlm.VlmLogLevel
+import com.example.vlm.VlmLogger
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
@@ -76,6 +82,9 @@ class OverlayManager(
     private var pickerView: View? = null
     private var regionSelectorView: View? = null
     private var gateCalibrationView: View? = null
+    private var logViewerView: View? = null
+    private var logObserverJob: Job? = null
+    private var logErrorsOnly: Boolean = false
     private var isCrosshairScanning: Boolean = false
 
     val isShowing: Boolean
@@ -85,7 +94,11 @@ class OverlayManager(
         get() = pickerView != null
 
     val isInteractiveOverlayOpen: Boolean
-        get() = pickerView != null || regionSelectorView != null || gateCalibrationView != null
+        get() =
+            pickerView != null ||
+                regionSelectorView != null ||
+                gateCalibrationView != null ||
+                logViewerView != null
 
     /**
      * Attaches the compact draggable floating control bar if overlay permission is granted.
@@ -132,8 +145,16 @@ class OverlayManager(
                 maxLines = 1
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(112)
-                setPadding(0, 0, dp(3), 0)
+                maxWidth = dp(122)
+                setPadding(dp(4), dp(3), dp(4), dp(3))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(8).toFloat()
+                        setColor(Color.parseColor("#182538"))
+                    }
+                contentDescription = context.getString(R.string.overlay_log_title)
+                setOnClickListener { showVlmLogViewer() }
             }
         statusTextView = statusLabel
 
@@ -147,6 +168,16 @@ class OverlayManager(
                 onTogglePause()
             }
         startPauseButton = pauseBtn
+
+        val logBtn =
+            createActionChip(
+                label = context.getString(R.string.overlay_btn_log),
+                bgColor = Color.parseColor("#242042"),
+                textColor = Color.parseColor("#C7B8FF"),
+                horizontalPaddingDp = 6,
+            ) {
+                showVlmLogViewer()
+            }
 
         val aimBtn =
             createActionChip(
@@ -192,6 +223,7 @@ class OverlayManager(
                 textColor = Color.parseColor("#FF7A8A"),
                 horizontalPaddingDp = 7,
             ) {
+                dismissVlmLogViewer()
                 dismissCrosshairPicker()
                 dismissRegionSelectorOverlay(restorePanel = false)
                 dismissGateCalibrationOverlay(restorePanel = false)
@@ -203,6 +235,7 @@ class OverlayManager(
         expandedBar.addView(dot)
         expandedBar.addView(statusLabel)
         expandedBar.addView(pauseBtn)
+        expandedBar.addView(logBtn)
         expandedBar.addView(aimBtn)
         expandedBar.addView(gatesBtn)
         expandedBar.addView(collapseBtn)
@@ -332,6 +365,7 @@ class OverlayManager(
             pickerView?.visibility = View.INVISIBLE
             regionSelectorView?.visibility = View.INVISIBLE
             gateCalibrationView?.visibility = View.INVISIBLE
+            logViewerView?.visibility = View.INVISIBLE
         }
     }
 
@@ -896,9 +930,295 @@ class OverlayManager(
         }
     }
 
+    /**
+     * Opens a translucent overlay popup displaying the latest 30 VLM diagnostic log lines
+     * with red error / yellow warning highlights, an "Errors only" filter toggle,
+     * and Clipboard copy + Close actions.
+     */
+    fun showVlmLogViewer() {
+        dismissVlmLogViewer()
+        if (!Settings.canDrawOverlays(context)) return
+
+        val (screenW, screenH) = resolveScreenSize()
+        val cardWidth = (screenW * 0.92f).toInt().coerceIn(dp(280), dp(460))
+        val maxListHeight = (screenH * 0.50f).toInt().coerceAtLeast(dp(200))
+
+        val card =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(14), dp(14), dp(12))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(20).toFloat()
+                        setColor(Color.parseColor("#F00B121D"))
+                        setStroke(dp(1), Color.parseColor("#66C7B8FF"))
+                    }
+                elevation = dp(14).toFloat()
+            }
+
+        val headerRow =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        bottomMargin = dp(10)
+                    }
+            }
+
+        val titleView =
+            TextView(context).apply {
+                text = context.getString(R.string.overlay_log_title)
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams =
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+        val listContainer =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+        fun renderEntries(entries: List<LogEntry>) {
+            listContainer.removeAllViews()
+            val filtered =
+                if (logErrorsOnly) {
+                    entries.filter { it.level == VlmLogLevel.ERROR }
+                } else {
+                    entries
+                }
+            val recent = filtered.takeLast(30).asReversed()
+            if (recent.isEmpty()) {
+                listContainer.addView(
+                    TextView(context).apply {
+                        text = context.getString(R.string.overlay_log_empty)
+                        setTextColor(Color.parseColor("#8DA2BC"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setPadding(dp(4), dp(12), dp(4), dp(12))
+                    }
+                )
+                return
+            }
+            recent.forEach { entry ->
+                val colorHex =
+                    when (entry.level) {
+                        VlmLogLevel.ERROR -> "#FF5C72"
+                        VlmLogLevel.WARN -> "#FFB74D"
+                        VlmLogLevel.DECISION -> "#00E676"
+                        VlmLogLevel.NET -> "#18FFFF"
+                        VlmLogLevel.INFO -> "#B8C7DC"
+                    }
+                listContainer.addView(
+                    TextView(context).apply {
+                        text = entry.formatLine()
+                        setTextColor(Color.parseColor(colorHex))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.MONOSPACE
+                        setPadding(dp(6), dp(4), dp(6), dp(4))
+                        background =
+                            GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(6).toFloat()
+                                setColor(
+                                    if (entry.level == VlmLogLevel.ERROR) {
+                                        Color.parseColor("#2A1219")
+                                    } else {
+                                        Color.parseColor("#131E2E")
+                                    }
+                                )
+                            }
+                        layoutParams =
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply {
+                                bottomMargin = dp(4)
+                            }
+                    }
+                )
+            }
+        }
+
+        val filterChip =
+            TextView(context).apply {
+                text = context.getString(R.string.overlay_log_errors_only)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                fun updateChipStyle() {
+                    if (logErrorsOnly) {
+                        setTextColor(Color.parseColor("#FFFFFF"))
+                        background =
+                            GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(10).toFloat()
+                                setColor(Color.parseColor("#B3263E"))
+                            }
+                    } else {
+                        setTextColor(Color.parseColor("#B5CBE6"))
+                        background =
+                            GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(10).toFloat()
+                                setColor(Color.parseColor("#1C2A3B"))
+                            }
+                    }
+                }
+                updateChipStyle()
+                setOnClickListener {
+                    logErrorsOnly = !logErrorsOnly
+                    updateChipStyle()
+                    renderEntries(VlmLogger.logs.value)
+                }
+            }
+
+        headerRow.addView(titleView)
+        headerRow.addView(filterChip)
+        card.addView(headerRow)
+
+        val scrollView =
+            ScrollView(context).apply {
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        maxListHeight,
+                    ).apply {
+                        bottomMargin = dp(10)
+                    }
+                addView(listContainer)
+            }
+        card.addView(scrollView)
+
+        val footerRow =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    )
+            }
+
+        val copyBtn =
+            TextView(context).apply {
+                text = context.getString(R.string.overlay_log_copy)
+                setTextColor(Color.parseColor("#032111"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minHeight = dp(38)
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.parseColor("#00E676"))
+                    }
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    ).apply {
+                        marginEnd = dp(8)
+                    }
+                setOnClickListener {
+                    val textToCopy = VlmLogger.exportAsText()
+                    val clipboard =
+                        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("VisionClick VLM Log", textToCopy))
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.toast_log_copied),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+
+        val closeBtn =
+            TextView(context).apply {
+                text = context.getString(R.string.overlay_log_close)
+                setTextColor(Color.parseColor("#EBF3FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minHeight = dp(38)
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.parseColor("#2A3B52"))
+                    }
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    )
+                setOnClickListener { dismissVlmLogViewer() }
+            }
+
+        footerRow.addView(copyBtn)
+        footerRow.addView(closeBtn)
+        card.addView(footerRow)
+
+        val backdrop =
+            FrameLayout(context).apply {
+                setBackgroundColor(Color.parseColor("#77000000"))
+                setOnClickListener { dismissVlmLogViewer() }
+                addView(
+                    card,
+                    FrameLayout.LayoutParams(
+                        cardWidth,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER,
+                    ),
+                )
+            }
+        card.setOnClickListener { /* consume backdrop tap */ }
+
+        val params =
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            )
+
+        try {
+            windowManager.addView(backdrop, params)
+            logViewerView = backdrop
+            logObserverJob =
+                uiScope.launch {
+                    VlmLogger.logs.collect { entries -> renderEntries(entries) }
+                }
+        } catch (ex: Exception) {
+            Log.e(TAG, "Failed to display VLM log overlay popup", ex)
+        }
+    }
+
+    fun dismissVlmLogViewer() {
+        logObserverJob?.cancel()
+        logObserverJob = null
+        logViewerView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        logViewerView = null
+    }
+
     fun destroy() {
         stateObserverJob?.cancel()
         stateObserverJob = null
+        dismissVlmLogViewer()
         dismissCrosshairPicker()
         dismissRegionSelectorOverlay(restorePanel = false)
         dismissGateCalibrationOverlay(restorePanel = false)

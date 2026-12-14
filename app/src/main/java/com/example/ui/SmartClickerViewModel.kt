@@ -19,9 +19,11 @@ import com.example.util.PermissionHelper
 import com.example.vision.GateConfig
 import com.example.vision.TessDataManager
 import com.example.vision.TessDataState
+import com.example.vlm.LogEntry
 import com.example.vlm.VlmClient
 import com.example.vlm.VlmConfig
 import com.example.vlm.VlmConfigRepository
+import com.example.vlm.VlmLogger
 import com.example.vlm.VlmModelsFetchResult
 import com.example.vlm.VlmTestResult
 import java.io.File
@@ -80,6 +82,7 @@ data class SmartClickerUiState(
     val vlmConfig: VlmConfig = VlmConfig(),
     val vlmTestState: VlmTestUiState = VlmTestUiState.Idle,
     val vlmModelsState: VlmModelsUiState = VlmModelsUiState(),
+    val vlmLogs: List<LogEntry> = emptyList(),
 ) {
     val enabledRulesCount: Int
         get() = rules.count { it.isEnabled }
@@ -147,11 +150,12 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
         }
 
     private val vlmCombinedFlow =
-        combine(vlmConfigRepository.config, vlmTestState, vlmModelsState) {
+        combine(vlmConfigRepository.config, vlmTestState, vlmModelsState, VlmLogger.logs) {
             vlmCfg,
             testSt,
-            modelsSt ->
-            Triple(vlmCfg, testSt, modelsSt)
+            modelsSt,
+            logs ->
+            Quadruple(vlmCfg, testSt, modelsSt, logs)
         }
 
     private val auxiliaryStateFlow =
@@ -160,8 +164,8 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
             TessDataManager.state,
             gateConfigRepository.config,
             vlmCombinedFlow,
-        ) { update, tess, gateCfg, vlmTriple ->
-            Quadruple(update, tess, gateCfg, vlmTriple)
+        ) { update, tess, gateCfg, vlmQuad ->
+            Quadruple(update, tess, gateCfg, vlmQuad)
         }
 
     val uiState: StateFlow<SmartClickerUiState> =
@@ -192,6 +196,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                 vlmConfig = aux.fourth.first,
                 vlmTestState = aux.fourth.second,
                 vlmModelsState = aux.fourth.third,
+                vlmLogs = aux.fourth.fourth,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -205,6 +210,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                     vlmConfig = vlmConfigRepository.getConfig(),
                     vlmTestState = vlmTestState.value,
                     vlmModelsState = vlmModelsState.value,
+                    vlmLogs = VlmLogger.logs.value,
                 ),
         )
 
@@ -318,6 +324,10 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
 
     fun resetVlmSystemPrompt() {
         vlmConfigRepository.resetSystemPrompt()
+    }
+
+    fun clearVlmLogs() {
+        VlmLogger.clear()
     }
 
     fun testVlmConnection() {

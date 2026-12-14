@@ -7,11 +7,14 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.vlm.VlmClient
 import com.example.vlm.VlmConfig
 import com.example.vlm.VlmConfigRepository
+import com.example.vlm.VlmLogLevel
+import com.example.vlm.VlmLogger
 import com.example.vlm.VlmResponse
 import com.example.vlm.VlmTriggerDecision
 import com.example.vlm.VlmTriggerTracker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -67,18 +70,18 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient scales to 768px quality 85 builds ordered schema and excludes flash-lite from thinkingConfig`() {
-        assertEquals(768, VlmClient.TARGET_IMAGE_WIDTH_PX)
-        assertEquals(85, VlmClient.JPEG_QUALITY)
-        assertEquals(5_000, VlmClient.CONNECT_TIMEOUT_MS)
-        assertEquals(7_000, VlmClient.READ_TIMEOUT_MS)
+    fun `vlmClient scales to 640px quality 75 uses fast timeouts and disables thinking except lite and pro`() {
+        assertEquals(640, VlmClient.TARGET_IMAGE_WIDTH_PX)
+        assertEquals(75, VlmClient.JPEG_QUALITY)
+        assertEquals(4_000, VlmClient.CONNECT_TIMEOUT_MS)
+        assertEquals(5_500, VlmClient.READ_TIMEOUT_MS)
 
         val src = Bitmap.createBitmap(1080, 2160, Bitmap.Config.ARGB_8888)
         src.eraseColor(Color.rgb(40, 80, 120))
 
         val scaled = VlmClient.scaleBitmapForVlm(src, VlmClient.TARGET_IMAGE_WIDTH_PX)
-        assertEquals(768, scaled.width)
-        assertEquals(1536, scaled.height)
+        assertEquals(640, scaled.width)
+        assertEquals(1280, scaled.height)
         if (scaled !== src) scaled.recycle()
 
         val base64 = VlmClient.encodeBitmapToJpegBase64(src)
@@ -86,7 +89,7 @@ class VlmSystemTest {
         assertFalse(src.isRecycled)
         src.recycle()
 
-        // Regular Flash model (without "lite"): MUST include thinkingConfig.thinkingBudget = 0
+        // Regular Flash model: MUST include thinkingConfig.thinkingBudget = 0
         val flashPayload =
             VlmClient.buildGeminiRequestPayload(
                 modelName = "gemini-2.5-flash",
@@ -109,7 +112,19 @@ class VlmSystemTest {
             assertEquals(field, ordering.getString(idx))
         }
 
-        // Flash-Lite model: MUST NOT include thinkingConfig (causes HTTP 400)
+        // gemini-4-hydrogen (neither "lite" nor "pro"): MUST include thinkingConfig.thinkingBudget = 0
+        val hydrogenPayload =
+            VlmClient.buildGeminiRequestPayload(
+                modelName = "gemini-4-hydrogen",
+                systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
+                base64Jpeg = base64,
+                userText = "Analyze",
+            )
+        val hydrogenGenCfg = hydrogenPayload.getJSONObject("generationConfig")
+        assertTrue(hydrogenGenCfg.has("thinkingConfig"))
+        assertEquals(0, hydrogenGenCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+
+        // Flash-Lite model: MUST NOT include thinkingConfig
         val flashLitePayload =
             VlmClient.buildGeminiRequestPayload(
                 modelName = "gemini-3.5-flash-lite",
@@ -119,15 +134,15 @@ class VlmSystemTest {
             )
         assertFalse(flashLitePayload.getJSONObject("generationConfig").has("thinkingConfig"))
 
-        // Non-Flash model: MUST NOT attach thinkingConfig
-        val hydrogenPayload =
+        // Pro model: MUST NOT include thinkingConfig
+        val proPayload =
             VlmClient.buildGeminiRequestPayload(
-                modelName = "gemini-4-hydrogen",
+                modelName = "gemini-2.5-pro",
                 systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
                 base64Jpeg = base64,
                 userText = "Analyze",
             )
-        assertFalse(hydrogenPayload.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertFalse(proPayload.getJSONObject("generationConfig").has("thinkingConfig"))
 
         // OpenAI-compatible payload must contain chain-of-thought instructions and image_url
         val openAiPayload =
@@ -196,39 +211,31 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient builds two-step fallback chain flash-lite then gemini-4-hydrogen on 503 429 and timeout`() {
-        assertTrue(VlmClient.isTransientFallbackError(503))
-        assertTrue(VlmClient.isTransientFallbackError(429))
-        assertTrue(VlmClient.isTransientFallbackError(VlmClient.ERROR_CODE_TIMEOUT))
-        assertFalse(VlmClient.isTransientFallbackError(400))
-        assertFalse(VlmClient.isTransientFallbackError(401))
-
-        val neonCfg = VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-neon")
-        assertEquals(
-            listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen"),
-            VlmClient.fallbackModelsFor(neonCfg),
-        )
+    fun `vlmClient selects single fallback model on 429 503 400 and timeout`() {
+        assertTrue(VlmClient.isFallbackError(429))
+        assertTrue(VlmClient.isFallbackError(503))
+        assertTrue(VlmClient.isFallbackError(400))
+        assertTrue(VlmClient.isFallbackError(VlmClient.ERROR_CODE_TIMEOUT))
+        assertFalse(VlmClient.isFallbackError(401))
+        assertFalse(VlmClient.isFallbackError(404))
 
         val hydrogenCfg =
             VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-hydrogen")
-        assertEquals(
-            listOf("gemini-3.5-flash-lite"),
-            VlmClient.fallbackModelsFor(hydrogenCfg),
-        )
+        assertEquals("gemini-3.5-flash-lite", VlmClient.fallbackModelFor(hydrogenCfg))
+
+        val neonCfg = VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-neon")
+        assertEquals("gemini-3.5-flash-lite", VlmClient.fallbackModelFor(neonCfg))
 
         val liteCfg =
             VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-3.5-flash-lite")
-        assertEquals(
-            listOf("gemini-4-hydrogen"),
-            VlmClient.fallbackModelsFor(liteCfg),
-        )
+        assertEquals("gemini-3.5-flash", VlmClient.fallbackModelFor(liteCfg))
 
         val openRouter =
             VlmConfig(
                 provider = VlmConfig.PROVIDER_OPENAI_COMPATIBLE,
                 modelName = VlmConfig.MODEL_QWEN_25_VL_72B,
             )
-        assertTrue(VlmClient.fallbackModelsFor(openRouter).isEmpty())
+        assertNull(VlmClient.fallbackModelFor(openRouter))
     }
 
     @Test
@@ -266,15 +273,16 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmTriggerTracker retries static WAIT after 2500ms and static CLICK after 5000ms`() {
+    fun `vlmTriggerTracker uses 6 percent stability threshold and retries static WAIT in 2500ms`() {
+        assertEquals(0.060f, VlmTriggerTracker.STABLE_DIFF_THRESHOLD, 0.0001f)
         val tracker = VlmTriggerTracker()
 
-        // Active combat frames never trigger requests
-        assertEquals(VlmTriggerDecision.SKIP_COMBAT, tracker.evaluateDiff(0.14f, 1_000L))
+        // Active combat frames (>= 6.0%) never trigger requests
+        assertEquals(VlmTriggerDecision.SKIP_COMBAT, tracker.evaluateDiff(0.08f, 1_000L))
 
-        // Screen stabilizes -> 2nd check sends
-        assertEquals(VlmTriggerDecision.WAIT_STABILIZING, tracker.evaluateDiff(0.01f, 1_300L))
-        assertEquals(VlmTriggerDecision.SEND_STABILIZED, tracker.evaluateDiff(0.01f, 1_600L))
+        // 4.5% minor spark/HUD animation is below 6.0% threshold -> treated as stable!
+        assertEquals(VlmTriggerDecision.WAIT_STABILIZING, tracker.evaluateDiff(0.045f, 1_300L))
+        assertEquals(VlmTriggerDecision.SEND_STABILIZED, tracker.evaluateDiff(0.045f, 1_600L))
 
         // After a CLICK response, static screen waits full 5000 ms safety retry
         tracker.markRequestCompleted(2_000L, wasWaitResponse = false)
@@ -282,29 +290,107 @@ class VlmSystemTest {
         assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 6_800L))
         assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 7_100L))
 
-        // After a WAIT response on a static screen, re-check triggers in just 2500 ms!
+        // After a WAIT response on a static screen, re-check triggers in just 2500 ms
         tracker.markRequestCompleted(7_200L, wasWaitResponse = true)
         assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 9_500L))
         assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 9_750L))
     }
 
     @Test
-    fun `vlmTriggerTracker 32x64 grid diff measures identical vs changed bitmaps accurately`() {
-        val black = createFilledBitmap(128, 256, Color.BLACK)
-        val blackCopy = createFilledBitmap(128, 256, Color.BLACK)
-        val white = createFilledBitmap(128, 256, Color.WHITE)
+    fun `vlmTriggerTracker detects two yellow gate arrows instantly and ignores chat band changes`() {
+        // 1) Chat-band exclusion: changing Y 53%..61% from black to white yields 0% diff!
+        val base = createFilledBitmap(200, 400, Color.BLACK)
+        val chatChanged = createFilledBitmap(200, 400, Color.BLACK)
+        val chatTop = (400 * 0.535f).toInt()
+        val chatBottom = (400 * 0.605f).toInt()
+        for (y in chatTop until chatBottom) {
+            for (x in 0 until 200) {
+                chatChanged.setPixel(x, y, Color.WHITE)
+            }
+        }
+        val gridBase = VlmTriggerTracker.sampleFrameGrid(base)
+        val gridChat = VlmTriggerTracker.sampleFrameGrid(chatChanged)
+        assertTrue(gridBase.size < 32 * 64)
+        assertEquals(0f, VlmTriggerTracker.computeGridDiffRatio(gridBase, gridChat), 0.0001f)
 
-        val gridA = VlmTriggerTracker.sampleFrameGrid(black)
-        val gridB = VlmTriggerTracker.sampleFrameGrid(blackCopy)
-        val gridC = VlmTriggerTracker.sampleFrameGrid(white)
+        // 2) Full white bitmap still yields 1.0 diff
+        val white = createFilledBitmap(200, 400, Color.WHITE)
+        val gridWhite = VlmTriggerTracker.sampleFrameGrid(white)
+        assertEquals(1f, VlmTriggerTracker.computeGridDiffRatio(gridBase, gridWhite), 0.0001f)
 
-        assertEquals(32 * 64, gridA.size)
-        assertEquals(0f, VlmTriggerTracker.computeGridDiffRatio(gridA, gridB), 0.0001f)
-        assertEquals(1f, VlmTriggerTracker.computeGridDiffRatio(gridA, gridC), 0.0001f)
+        // 3) Yellow gate arrows ▼ on only LEFT side must NOT trigger instant dispatch
+        val brightYellow = Color.rgb(255, 220, 20) // Hue ~51, Sat ~0.92, Val = 1.0
+        val leftOnlyArrows = createFilledBitmap(200, 400, Color.BLACK)
+        for (y in 130 until 140) {
+            for (x in 55 until 65) { // 100 yellow px in left half (X 27.5%..32.5%, Y 32.5%..35%)
+                leftOnlyArrows.setPixel(x, y, brightYellow)
+            }
+        }
+        assertFalse(VlmTriggerTracker.detectYellowGateArrows(leftOnlyArrows))
 
-        black.recycle()
-        blackCopy.recycle()
+        // 4) Yellow gate arrows ▼ on BOTH left and right halves trigger instant dispatch on frame 1!
+        val bothArrows = leftOnlyArrows.copy(Bitmap.Config.ARGB_8888, true)
+        for (y in 130 until 140) {
+            for (x in 135 until 145) { // 100 yellow px in right half (X 67.5%..72.5%, Y 32.5%..35%)
+                bothArrows.setPixel(x, y, brightYellow)
+            }
+        }
+        assertTrue(VlmTriggerTracker.detectYellowGateArrows(bothArrows))
+
+        val tracker = VlmTriggerTracker()
+        val (decision, diff) = tracker.evaluateBitmap(bothArrows, 10_000L)
+        assertEquals(VlmTriggerDecision.SEND_INSTANT_ARROWS, decision)
+        assertEquals(0f, diff, 0.0001f)
+
+        base.recycle()
+        chatChanged.recycle()
         white.recycle()
+        leftOnlyArrows.recycle()
+        bothArrows.recycle()
+    }
+
+    @Test
+    fun `vlmLogger enforces 100-entry ring buffer formats lines exports text and trims file over 200KB`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        VlmLogger.init(context)
+        VlmLogger.clear()
+
+        assertTrue(VlmLogger.logs.value.isEmpty())
+        assertEquals("", VlmLogger.exportAsText())
+
+        // Write 120 entries -> ring buffer must retain only the latest 100
+        for (i in 1..120) {
+            VlmLogger.log(
+                if (i % 2 == 0) VlmLogLevel.NET else VlmLogLevel.INFO,
+                "Event #$i",
+            )
+        }
+        val entries = VlmLogger.logs.value
+        assertEquals(VlmLogger.MAX_ENTRIES, entries.size)
+        assertEquals("Event #21", entries.first().message)
+        assertEquals("Event #120", entries.last().message)
+
+        val firstLine = entries.first().formatLine()
+        assertTrue(
+            Regex("""^\[\d{2}:\d{2}:\d{2}\.\d{3}] \[INFO] Event #21$""").matches(firstLine)
+        )
+
+        val exported = VlmLogger.exportAsText()
+        assertEquals(100, exported.lines().size)
+        assertTrue(exported.contains("[NET] Event #120"))
+
+        // Verify disk persistence & >200 KB trim
+        val payload = "X".repeat(2_048)
+        for (i in 1..130) {
+            VlmLogger.warn("trim-$i $payload")
+        }
+        val logFile = VlmLogger.getLogFileForTesting()
+        assertTrue(logFile != null && logFile.exists())
+        assertTrue(logFile!!.length() <= VlmLogger.MAX_FILE_BYTES)
+        assertTrue(logFile.length() > 0L)
+
+        VlmLogger.clear()
+        assertTrue(VlmLogger.logs.value.isEmpty())
     }
 
     private fun createFilledBitmap(width: Int, height: Int, color: Int): Bitmap {
