@@ -65,9 +65,11 @@ object VlmClient {
     const val CONNECT_TIMEOUT_MS = 5_000
     const val READ_TIMEOUT_MS = 7_000
     const val HTTP_TOO_MANY_REQUESTS = 429
+    const val HTTP_NOT_FOUND = 404
     const val HTTP_SERVICE_UNAVAILABLE = 503
     const val ERROR_CODE_TIMEOUT = -10
     const val FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_35_FLASH_LITE
+    const val SECONDARY_FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_4_HYDROGEN
     private const val MAX_REASON_LENGTH = 40
     private const val DEFAULT_LEFT_GATE_NORM_X = 295
     private const val DEFAULT_RIGHT_GATE_NORM_X = 705
@@ -116,14 +118,29 @@ object VlmClient {
             val primaryResponse = executeAnalyzeAttempt(config, apiKey, base64Jpeg)
             if (
                 primaryResponse is VlmResponse.Error &&
-                    shouldFallbackToFlashLite(config, primaryResponse.code)
+                    isTransientFallbackError(primaryResponse.code)
             ) {
-                Log.w(
-                    TAG,
-                    "Primary model ${config.effectiveModelName} failed (code=${primaryResponse.code}); falling back to $FALLBACK_MODEL_NAME",
-                )
-                val fallbackConfig = config.copy(modelName = FALLBACK_MODEL_NAME)
-                return@withContext executeAnalyzeAttempt(fallbackConfig, apiKey, base64Jpeg)
+                var lastResponse: VlmResponse = primaryResponse
+                val fallbacks = fallbackModelsFor(config)
+                for (fallbackModel in fallbacks) {
+                    Log.w(
+                        TAG,
+                        "Model failed (code=${(lastResponse as? VlmResponse.Error)?.code}); falling back to $fallbackModel",
+                    )
+                    val fallbackConfig = config.copy(modelName = fallbackModel)
+                    val attempt = executeAnalyzeAttempt(fallbackConfig, apiKey, base64Jpeg)
+                    if (attempt !is VlmResponse.Error) {
+                        return@withContext attempt
+                    }
+                    lastResponse = attempt
+                    if (
+                        !isTransientFallbackError(attempt.code) &&
+                            attempt.code != HTTP_NOT_FOUND
+                    ) {
+                        return@withContext attempt
+                    }
+                }
+                return@withContext lastResponse
             }
             primaryResponse
         }
@@ -208,16 +225,21 @@ object VlmClient {
         }
     }
 
-    internal fun shouldFallbackToFlashLite(config: VlmConfig, errorCode: Int): Boolean {
-        if (!config.isGemini) return false
-        val isRecoverableTransientError =
-            errorCode == HTTP_SERVICE_UNAVAILABLE ||
-                errorCode == HTTP_TOO_MANY_REQUESTS ||
-                errorCode == ERROR_CODE_TIMEOUT
-        if (!isRecoverableTransientError) return false
-        val normalizedModel = config.effectiveModelName.removePrefix("models/")
-        return !normalizedModel.equals(FALLBACK_MODEL_NAME, ignoreCase = true)
+    internal fun isTransientFallbackError(errorCode: Int): Boolean =
+        errorCode == HTTP_SERVICE_UNAVAILABLE ||
+            errorCode == HTTP_TOO_MANY_REQUESTS ||
+            errorCode == ERROR_CODE_TIMEOUT
+
+    internal fun fallbackModelsFor(config: VlmConfig): List<String> {
+        if (!config.isGemini) return emptyList()
+        val normalizedPrimary = config.effectiveModelName.removePrefix("models/")
+        return listOf(FALLBACK_MODEL_NAME, SECONDARY_FALLBACK_MODEL_NAME)
+            .filterNot { it.equals(normalizedPrimary, ignoreCase = true) }
     }
+
+    internal fun shouldDisableThinkingForModel(modelName: String): Boolean =
+        modelName.contains("flash", ignoreCase = true) &&
+            !modelName.contains("lite", ignoreCase = true)
 
     internal fun scaleBitmapForVlm(bitmap: Bitmap, targetWidth: Int): Bitmap {
         val srcWidth = bitmap.width
@@ -310,8 +332,9 @@ object VlmClient {
                 .put("responseMimeType", "application/json")
                 .put("responseSchema", responseSchema)
 
-        // Disable hidden thinking tokens on Gemini Flash models for fast click latency.
-        if (modelName.contains("flash", ignoreCase = true)) {
+        // Disable hidden thinking tokens on Gemini Flash models, EXCEPT flash-lite variants
+        // which do not support thinkingConfig and return HTTP 400 if it is included.
+        if (shouldDisableThinkingForModel(modelName)) {
             generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
         }
 

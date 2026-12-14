@@ -37,9 +37,12 @@ class VlmSystemTest {
         val initial = repo.getConfig()
         assertTrue(initial.useVlmMode)
         assertEquals(VlmConfig.PROVIDER_GEMINI, initial.provider)
-        assertEquals(VlmConfig.MODEL_GEMINI_35_FLASH_LITE, initial.modelName)
+        assertEquals(VlmConfig.MODEL_GEMINI_4_HYDROGEN, initial.modelName)
         assertEquals(VlmConfig.DEFAULT_GEMINI_ENDPOINT, initial.customEndpoint)
         assertTrue(initial.systemPrompt.contains("has_gate_arrows"))
+        assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_4_HYDROGEN))
+        assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_4_NEON))
+        assertTrue(VlmConfig.MODEL_PRESETS.contains(VlmConfig.MODEL_GEMINI_35_FLASH_LITE))
 
         repo.selectModelPreset(VlmConfig.MODEL_QWEN_25_VL_72B)
         val openRouterCfg = repo.getConfig()
@@ -47,10 +50,10 @@ class VlmSystemTest {
         assertEquals(VlmConfig.MODEL_QWEN_25_VL_72B, openRouterCfg.modelName)
         assertEquals(VlmConfig.DEFAULT_OPENAI_ENDPOINT, openRouterCfg.customEndpoint)
 
-        repo.selectModelPreset(VlmConfig.MODEL_GEMINI_38_FLASH)
+        repo.selectModelPreset(VlmConfig.MODEL_GEMINI_4_NEON)
         val geminiCfg = repo.getConfig()
         assertEquals(VlmConfig.PROVIDER_GEMINI, geminiCfg.provider)
-        assertEquals(VlmConfig.MODEL_GEMINI_38_FLASH, geminiCfg.modelName)
+        assertEquals(VlmConfig.MODEL_GEMINI_4_NEON, geminiCfg.modelName)
         assertEquals(VlmConfig.DEFAULT_GEMINI_ENDPOINT, geminiCfg.customEndpoint)
 
         repo.setSystemPrompt("Кастомный промт")
@@ -64,7 +67,7 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient scales to 768px quality 85 builds ordered schema and disables thinking for Flash`() {
+    fun `vlmClient scales to 768px quality 85 builds ordered schema and excludes flash-lite from thinkingConfig`() {
         assertEquals(768, VlmClient.TARGET_IMAGE_WIDTH_PX)
         assertEquals(85, VlmClient.JPEG_QUALITY)
         assertEquals(5_000, VlmClient.CONNECT_TIMEOUT_MS)
@@ -83,10 +86,10 @@ class VlmSystemTest {
         assertFalse(src.isRecycled)
         src.recycle()
 
-        // Flash model: must include thinkingConfig.thinkingBudget = 0 and exact ordered schema fields
+        // Regular Flash model (without "lite"): MUST include thinkingConfig.thinkingBudget = 0
         val flashPayload =
             VlmClient.buildGeminiRequestPayload(
-                modelName = "gemini-3.8-flash",
+                modelName = "gemini-2.5-flash",
                 systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
                 base64Jpeg = base64,
                 userText = "Analyze",
@@ -106,15 +109,25 @@ class VlmSystemTest {
             assertEquals(field, ordering.getString(idx))
         }
 
-        // Non-Flash model: must NOT attach thinkingConfig
-        val proPayload =
+        // Flash-Lite model: MUST NOT include thinkingConfig (causes HTTP 400)
+        val flashLitePayload =
             VlmClient.buildGeminiRequestPayload(
-                modelName = "gemini-2.5-pro",
+                modelName = "gemini-3.5-flash-lite",
                 systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
                 base64Jpeg = base64,
                 userText = "Analyze",
             )
-        assertFalse(proPayload.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertFalse(flashLitePayload.getJSONObject("generationConfig").has("thinkingConfig"))
+
+        // Non-Flash model: MUST NOT attach thinkingConfig
+        val hydrogenPayload =
+            VlmClient.buildGeminiRequestPayload(
+                modelName = "gemini-4-hydrogen",
+                systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
+                base64Jpeg = base64,
+                userText = "Analyze",
+            )
+        assertFalse(hydrogenPayload.getJSONObject("generationConfig").has("thinkingConfig"))
 
         // OpenAI-compatible payload must contain chain-of-thought instructions and image_url
         val openAiPayload =
@@ -183,24 +196,39 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient triggers flash-lite fallback on 503 429 and timeout only for non-fallback Gemini models`() {
-        val flash38 = VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-3.8-flash")
-        assertTrue(VlmClient.shouldFallbackToFlashLite(flash38, 503))
-        assertTrue(VlmClient.shouldFallbackToFlashLite(flash38, 429))
-        assertTrue(VlmClient.shouldFallbackToFlashLite(flash38, VlmClient.ERROR_CODE_TIMEOUT))
-        assertFalse(VlmClient.shouldFallbackToFlashLite(flash38, 401))
+    fun `vlmClient builds two-step fallback chain flash-lite then gemini-4-hydrogen on 503 429 and timeout`() {
+        assertTrue(VlmClient.isTransientFallbackError(503))
+        assertTrue(VlmClient.isTransientFallbackError(429))
+        assertTrue(VlmClient.isTransientFallbackError(VlmClient.ERROR_CODE_TIMEOUT))
+        assertFalse(VlmClient.isTransientFallbackError(400))
+        assertFalse(VlmClient.isTransientFallbackError(401))
 
-        val alreadyLite =
+        val neonCfg = VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-neon")
+        assertEquals(
+            listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen"),
+            VlmClient.fallbackModelsFor(neonCfg),
+        )
+
+        val hydrogenCfg =
+            VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-4-hydrogen")
+        assertEquals(
+            listOf("gemini-3.5-flash-lite"),
+            VlmClient.fallbackModelsFor(hydrogenCfg),
+        )
+
+        val liteCfg =
             VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-3.5-flash-lite")
-        assertFalse(VlmClient.shouldFallbackToFlashLite(alreadyLite, 503))
-        assertFalse(VlmClient.shouldFallbackToFlashLite(alreadyLite, 429))
+        assertEquals(
+            listOf("gemini-4-hydrogen"),
+            VlmClient.fallbackModelsFor(liteCfg),
+        )
 
         val openRouter =
             VlmConfig(
                 provider = VlmConfig.PROVIDER_OPENAI_COMPATIBLE,
                 modelName = VlmConfig.MODEL_QWEN_25_VL_72B,
             )
-        assertFalse(VlmClient.shouldFallbackToFlashLite(openRouter, 503))
+        assertTrue(VlmClient.fallbackModelsFor(openRouter).isEmpty())
     }
 
     @Test

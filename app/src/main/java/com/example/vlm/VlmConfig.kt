@@ -37,16 +37,18 @@ data class VlmConfig(
         const val PROVIDER_GEMINI = "GEMINI"
         const val PROVIDER_OPENAI_COMPATIBLE = "OPENAI_COMPATIBLE"
 
+        const val MODEL_GEMINI_4_HYDROGEN = "gemini-4-hydrogen"
+        const val MODEL_GEMINI_4_NEON = "gemini-4-neon"
         const val MODEL_GEMINI_35_FLASH_LITE = "gemini-3.5-flash-lite"
-        const val MODEL_GEMINI_38_FLASH = "gemini-3.8-flash"
         const val MODEL_QWEN_25_VL_72B = "qwen/qwen2.5-vl-72b-instruct"
 
-        const val DEFAULT_MODEL_NAME = MODEL_GEMINI_35_FLASH_LITE
+        const val DEFAULT_MODEL_NAME = MODEL_GEMINI_4_HYDROGEN
 
         val MODEL_PRESETS: List<String> =
             listOf(
+                MODEL_GEMINI_4_HYDROGEN,
+                MODEL_GEMINI_4_NEON,
                 MODEL_GEMINI_35_FLASH_LITE,
-                MODEL_GEMINI_38_FLASH,
                 MODEL_QWEN_25_VL_72B,
             )
 
