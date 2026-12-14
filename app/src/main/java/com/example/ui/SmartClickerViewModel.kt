@@ -22,6 +22,7 @@ import com.example.vision.TessDataState
 import com.example.vlm.VlmClient
 import com.example.vlm.VlmConfig
 import com.example.vlm.VlmConfigRepository
+import com.example.vlm.VlmModelsFetchResult
 import com.example.vlm.VlmTestResult
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -78,6 +79,7 @@ data class SmartClickerUiState(
     val gateConfig: GateConfig = GateConfig(),
     val vlmConfig: VlmConfig = VlmConfig(),
     val vlmTestState: VlmTestUiState = VlmTestUiState.Idle,
+    val vlmModelsState: VlmModelsUiState = VlmModelsUiState(),
 ) {
     val enabledRulesCount: Int
         get() = rules.count { it.isEnabled }
@@ -101,6 +103,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
     private val addDialogVisible = MutableStateFlow(false)
     private val updateState = MutableStateFlow(UpdateUiState())
     private val vlmTestState = MutableStateFlow<VlmTestUiState>(VlmTestUiState.Idle)
+    private val vlmModelsState = MutableStateFlow(VlmModelsUiState())
 
     private val _updateEvents = MutableSharedFlow<UpdateFeedbackEvent>(extraBufferCapacity = 4)
     val updateEvents: SharedFlow<UpdateFeedbackEvent> = _updateEvents.asSharedFlow()
@@ -109,6 +112,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
     private var updateDownloadJob: Job? = null
     private var tessDownloadJob: Job? = null
     private var vlmTestJob: Job? = null
+    private var vlmModelsJob: Job? = null
     private var pendingInstallApk: File? = null
 
     init {
@@ -143,8 +147,11 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
         }
 
     private val vlmCombinedFlow =
-        combine(vlmConfigRepository.config, vlmTestState) { vlmCfg, testSt ->
-            vlmCfg to testSt
+        combine(vlmConfigRepository.config, vlmTestState, vlmModelsState) {
+            vlmCfg,
+            testSt,
+            modelsSt ->
+            Triple(vlmCfg, testSt, modelsSt)
         }
 
     private val auxiliaryStateFlow =
@@ -153,8 +160,8 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
             TessDataManager.state,
             gateConfigRepository.config,
             vlmCombinedFlow,
-        ) { update, tess, gateCfg, vlmPair ->
-            Quadruple(update, tess, gateCfg, vlmPair)
+        ) { update, tess, gateCfg, vlmTriple ->
+            Quadruple(update, tess, gateCfg, vlmTriple)
         }
 
     val uiState: StateFlow<SmartClickerUiState> =
@@ -184,6 +191,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                 gateConfig = aux.third,
                 vlmConfig = aux.fourth.first,
                 vlmTestState = aux.fourth.second,
+                vlmModelsState = aux.fourth.third,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -196,6 +204,7 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                     gateConfig = gateConfigRepository.getConfig(),
                     vlmConfig = vlmConfigRepository.getConfig(),
                     vlmTestState = vlmTestState.value,
+                    vlmModelsState = vlmModelsState.value,
                 ),
         )
 
@@ -330,6 +339,38 @@ class SmartClickerViewModel(application: Application) : AndroidViewModel(applica
                                 result.message
                             }
                         vlmTestState.value = VlmTestUiState.Error(msg)
+                    }
+                }
+            }
+    }
+
+    fun fetchAvailableVlmModels() {
+        if (vlmModelsState.value.isLoading) return
+        val apiKey = vlmConfigRepository.getConfig().apiKey
+        vlmModelsJob?.cancel()
+        vlmModelsJob =
+            viewModelScope.launch {
+                vlmModelsState.update { it.copy(isLoading = true, errorMessage = null) }
+                when (val result = VlmClient.fetchAvailableGeminiModels(apiKey)) {
+                    is VlmModelsFetchResult.Success -> {
+                        vlmModelsState.value =
+                            VlmModelsUiState(
+                                isLoading = false,
+                                models = result.models,
+                                errorMessage = null,
+                                hasLoaded = true,
+                            )
+                    }
+                    is VlmModelsFetchResult.Failure -> {
+                        val msg =
+                            if (result.code > 0) {
+                                "Ошибка ${result.code}: ${result.message}"
+                            } else {
+                                result.message
+                            }
+                        vlmModelsState.update {
+                            it.copy(isLoading = false, errorMessage = msg)
+                        }
                     }
                 }
             }

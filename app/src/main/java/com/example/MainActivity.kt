@@ -276,6 +276,7 @@ class MainActivity : ComponentActivity() {
                         onVlmApiKeyChange = viewModel::setVlmApiKey,
                         onVlmModelNameChange = viewModel::setVlmModelName,
                         onVlmSelectModelPreset = viewModel::selectVlmModelPreset,
+                        onVlmFetchAvailableModels = viewModel::fetchAvailableVlmModels,
                         onVlmEndpointChange = viewModel::setVlmCustomEndpoint,
                         onVlmSystemPromptChange = viewModel::setVlmSystemPrompt,
                         onVlmResetPrompt = {

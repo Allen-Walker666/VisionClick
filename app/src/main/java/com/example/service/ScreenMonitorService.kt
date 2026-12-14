@@ -891,7 +891,7 @@ class ScreenMonitorService : Service() {
                 delay(VLM_POLL_INTERVAL_MS)
             }
             is VlmResponse.Wait -> {
-                vlmTriggerTracker.markRequestCompleted(completedAt)
+                vlmTriggerTracker.markRequestCompleted(completedAt, wasWaitResponse = true)
                 val waitLabel = getString(R.string.vlm_status_wait_reason, response.reason)
                 lastVlmStatusHint = waitLabel
                 publishState(

@@ -36,17 +36,20 @@ class VlmTriggerTracker(
     private val requiredStableChecks: Int = REQUIRED_STABLE_CHECKS,
     private val minRequestIntervalMs: Long = MIN_REQUEST_INTERVAL_MS,
     private val safetyRetryIntervalMs: Long = STATIC_SAFETY_RETRY_MS,
+    private val waitStaticRetryIntervalMs: Long = WAIT_STATIC_RETRY_MS,
 ) {
     private var previousGrid: IntArray? = null
     private var consecutiveStableChecks: Int = 0
     private var lastRequestAtMs: Long = 0L
     private var lastActionAtMs: Long = 0L
     private var screenChangedSinceLastRequest: Boolean = true
+    private var lastResultWasWait: Boolean = false
 
     fun reset() {
         previousGrid = null
         consecutiveStableChecks = 0
         screenChangedSinceLastRequest = true
+        lastResultWasWait = false
     }
 
     /**
@@ -88,9 +91,11 @@ class VlmTriggerTracker(
 
         val elapsedSinceAction =
             if (lastActionAtMs == 0L) Long.MAX_VALUE else (nowMs - lastActionAtMs)
+        val requiredStaticInterval =
+            if (lastResultWasWait) waitStaticRetryIntervalMs else safetyRetryIntervalMs
         if (
             !screenChangedSinceLastRequest &&
-                elapsedSinceAction >= safetyRetryIntervalMs &&
+                elapsedSinceAction >= requiredStaticInterval &&
                 elapsedSinceRequest >= minRequestIntervalMs
         ) {
             return VlmTriggerDecision.SEND_SAFETY_RETRY
@@ -99,10 +104,11 @@ class VlmTriggerTracker(
         return VlmTriggerDecision.WAIT_COOLDOWN
     }
 
-    fun markRequestCompleted(nowMs: Long) {
+    fun markRequestCompleted(nowMs: Long, wasWaitResponse: Boolean = false) {
         lastRequestAtMs = nowMs
         lastActionAtMs = nowMs
         screenChangedSinceLastRequest = false
+        lastResultWasWait = wasWaitResponse
     }
 
     companion object {
@@ -111,6 +117,7 @@ class VlmTriggerTracker(
         const val STABLE_DIFF_THRESHOLD = 0.035f
         const val REQUIRED_STABLE_CHECKS = 2
         const val MIN_REQUEST_INTERVAL_MS = 2_500L
+        const val WAIT_STATIC_RETRY_MS = 2_500L
         const val STATIC_SAFETY_RETRY_MS = 5_000L
 
         /**

@@ -45,22 +45,52 @@ sealed class VlmTestResult {
 }
 
 /**
+ * Result of fetching the live list of available Gemini models from Google's API.
+ */
+sealed class VlmModelsFetchResult {
+    data class Success(val models: List<String>) : VlmModelsFetchResult()
+
+    data class Failure(val code: Int, val message: String) : VlmModelsFetchResult()
+}
+
+/**
  * Zero-dependency HTTP client for Gemini and OpenAI-compatible VLM endpoints
  * built on [HttpURLConnection] and [org.json].
  */
 object VlmClient {
 
     private const val TAG = "VlmClient"
-    const val TARGET_IMAGE_WIDTH_PX = 540
-    const val JPEG_QUALITY = 70
-    const val CONNECT_TIMEOUT_MS = 8_000
-    const val READ_TIMEOUT_MS = 15_000
+    const val TARGET_IMAGE_WIDTH_PX = 768
+    const val JPEG_QUALITY = 85
+    const val CONNECT_TIMEOUT_MS = 5_000
+    const val READ_TIMEOUT_MS = 7_000
     const val HTTP_TOO_MANY_REQUESTS = 429
+    const val HTTP_SERVICE_UNAVAILABLE = 503
+    const val ERROR_CODE_TIMEOUT = -10
+    const val FALLBACK_MODEL_NAME = VlmConfig.MODEL_GEMINI_35_FLASH_LITE
     private const val MAX_REASON_LENGTH = 40
+    private const val DEFAULT_LEFT_GATE_NORM_X = 295
+    private const val DEFAULT_RIGHT_GATE_NORM_X = 705
+    private const val DEFAULT_GATE_NORM_Y = 435
+
+    private val GATE_ENUM_VALUES = listOf("DIAMOND", "ORANGE", "GOLD", "PURPLE", "NONE")
+
+    private val CHAIN_OF_THOUGHT_PROTOCOL_RULE =
+        """
+        СТРОГИЙ ПРОТОКОЛ ОТВЕТА:
+        1) Сначала проверь has_gate_arrows (true, если в центре экрана видны два жёлтых треугольника-указателя ▼ над двумя порталами).
+        2) Определи left_gate и right_gate из ["DIAMOND", "ORANGE", "GOLD", "PURPLE", "NONE"] (DIAMOND = перламутровые/радужно-голубые 5 ромбов, ORANGE = оранжевые 3 ромба, GOLD = золотые/жёлтые 2 ромба, PURPLE = фиолетовые 1 ромб).
+        3) ОБЯЗАТЕЛЬНОЕ ПРАВИЛО: Если has_gate_arrows == true, возвращать action = "WAIT" СТРОГО ЗАПРЕЩЕНО — обязательно выбери портал с высшим рангом (DIAMOND > ORANGE > GOLD > PURPLE) и верни action = "CLICK" с координатами центра этого портала (x, y от 0 до 1000).
+        4) В reason укажи краткий итог на русском до 40 символов (например: "Перламутровые > Оранжевые").
+        """.trimIndent()
 
     /**
-     * Scales [bitmap] down to [TARGET_IMAGE_WIDTH_PX] width preserving aspect ratio, encodes it
-     * as JPEG (quality 70) in Base64, and queries the configured VLM endpoint on [Dispatchers.IO].
+     * Scales [bitmap] down to [TARGET_IMAGE_WIDTH_PX] (768 px) preserving aspect ratio, compresses
+     * to JPEG (quality 85) in Base64, and queries the configured VLM endpoint on [Dispatchers.IO].
+     *
+     * On HTTP 503, HTTP 429, or [SocketTimeoutException] with a non-fallback Gemini model,
+     * transparently retries once against [FALLBACK_MODEL_NAME] (`gemini-3.5-flash-lite`)
+     * within the same call without stopping the autoclicker.
      */
     suspend fun analyzeScreen(
         bitmap: Bitmap,
@@ -83,34 +113,48 @@ object VlmClient {
                     )
                 }
 
-            val requestSpec =
-                try {
-                    if (config.isGemini) {
-                        buildGeminiAnalyzeRequest(config, apiKey, base64Jpeg)
-                    } else {
-                        buildOpenAiAnalyzeRequest(config, apiKey, base64Jpeg)
-                    }
-                } catch (ex: Exception) {
-                    return@withContext VlmResponse.Error(
-                        code = -2,
-                        message = ex.message ?: "Неверный URL/конфиг",
-                    )
-                }
+            val primaryResponse = executeAnalyzeAttempt(config, apiKey, base64Jpeg)
+            if (
+                primaryResponse is VlmResponse.Error &&
+                    shouldFallbackToFlashLite(config, primaryResponse.code)
+            ) {
+                Log.w(
+                    TAG,
+                    "Primary model ${config.effectiveModelName} failed (code=${primaryResponse.code}); falling back to $FALLBACK_MODEL_NAME",
+                )
+                val fallbackConfig = config.copy(modelName = FALLBACK_MODEL_NAME)
+                return@withContext executeAnalyzeAttempt(fallbackConfig, apiKey, base64Jpeg)
+            }
+            primaryResponse
+        }
 
-            val httpResult = executePostJson(requestSpec)
-            if (!httpResult.isSuccess) {
-                val parsedErr = extractApiErrorMessage(httpResult.body)
-                return@withContext VlmResponse.Error(
-                    code = httpResult.code,
-                    message = parsedErr ?: httpResult.fallbackError,
+    /**
+     * Fetches available Gemini models supporting `generateContent` for the provided [apiKey]
+     * from `https://generativelanguage.googleapis.com/v1beta/models?key={apiKey}`.
+     */
+    suspend fun fetchAvailableGeminiModels(apiKey: String): VlmModelsFetchResult =
+        withContext(Dispatchers.IO) {
+            val trimmedKey = apiKey.trim()
+            if (trimmedKey.isEmpty()) {
+                return@withContext VlmModelsFetchResult.Failure(
+                    code = 0,
+                    message = "Сначала укажите API-ключ",
                 )
             }
 
-            if (config.isGemini) {
-                parseGeminiResponseBody(httpResult.body)
-            } else {
-                parseOpenAiResponseBody(httpResult.body)
+            val encodedKey = URLEncoder.encode(trimmedKey, Charsets.UTF_8.name())
+            val url = "${VlmConfig.DEFAULT_GEMINI_ENDPOINT}?key=$encodedKey"
+            val httpResult = executeGetJson(url)
+            if (!httpResult.isSuccess) {
+                val errMsg = extractApiErrorMessage(httpResult.body) ?: httpResult.fallbackError
+                return@withContext VlmModelsFetchResult.Failure(
+                    code = httpResult.code,
+                    message = errMsg,
+                )
             }
+
+            val models = parseAvailableGeminiModels(httpResult.body)
+            VlmModelsFetchResult.Success(models)
         }
 
     /**
@@ -147,8 +191,8 @@ object VlmClient {
         }
 
     /**
-     * Scales [bitmap] down to width [TARGET_IMAGE_WIDTH_PX] (preserving aspect ratio) and
-     * compresses to Base64 JPEG with quality [JPEG_QUALITY]. Never recycles the caller's [bitmap].
+     * Scales [bitmap] down to width [TARGET_IMAGE_WIDTH_PX] (768 px, preserving aspect ratio) and
+     * compresses to Base64 JPEG with quality [JPEG_QUALITY] (85). Never recycles caller's [bitmap].
      */
     fun encodeBitmapToJpegBase64(bitmap: Bitmap): String {
         val scaled = scaleBitmapForVlm(bitmap, TARGET_IMAGE_WIDTH_PX)
@@ -162,6 +206,17 @@ object VlmClient {
                 scaled.recycle()
             }
         }
+    }
+
+    internal fun shouldFallbackToFlashLite(config: VlmConfig, errorCode: Int): Boolean {
+        if (!config.isGemini) return false
+        val isRecoverableTransientError =
+            errorCode == HTTP_SERVICE_UNAVAILABLE ||
+                errorCode == HTTP_TOO_MANY_REQUESTS ||
+                errorCode == ERROR_CODE_TIMEOUT
+        if (!isRecoverableTransientError) return false
+        val normalizedModel = config.effectiveModelName.removePrefix("models/")
+        return !normalizedModel.equals(FALLBACK_MODEL_NAME, ignoreCase = true)
     }
 
     internal fun scaleBitmapForVlm(bitmap: Bitmap, targetWidth: Int): Bitmap {
@@ -178,10 +233,12 @@ object VlmClient {
     }
 
     internal fun buildGeminiRequestPayload(
+        modelName: String,
         systemPrompt: String,
         base64Jpeg: String?,
         userText: String,
     ): JSONObject {
+        val fullSystemInstruction = "$systemPrompt\n\n$CHAIN_OF_THOUGHT_PROTOCOL_RULE"
         val userParts =
             JSONArray().apply {
                 put(JSONObject().put("text", userText))
@@ -197,25 +254,54 @@ object VlmClient {
                 }
             }
 
+        val gateEnumArray = JSONArray().apply { GATE_ENUM_VALUES.forEach { put(it) } }
+        val gateEnumArrayRight = JSONArray().apply { GATE_ENUM_VALUES.forEach { put(it) } }
+        val orderedFields =
+            JSONArray()
+                .put("has_gate_arrows")
+                .put("left_gate")
+                .put("right_gate")
+                .put("action")
+                .put("x")
+                .put("y")
+                .put("reason")
+
+        val properties =
+            JSONObject()
+                .put("has_gate_arrows", JSONObject().put("type", "BOOLEAN"))
+                .put(
+                    "left_gate",
+                    JSONObject().put("type", "STRING").put("enum", gateEnumArray),
+                )
+                .put(
+                    "right_gate",
+                    JSONObject().put("type", "STRING").put("enum", gateEnumArrayRight),
+                )
+                .put(
+                    "action",
+                    JSONObject()
+                        .put("type", "STRING")
+                        .put("enum", JSONArray().put("CLICK").put("WAIT")),
+                )
+                .put("x", JSONObject().put("type", "INTEGER"))
+                .put("y", JSONObject().put("type", "INTEGER"))
+                .put("reason", JSONObject().put("type", "STRING"))
+
         val responseSchema =
             JSONObject()
                 .put("type", "OBJECT")
+                .put("properties", properties)
+                .put("required", orderedFields)
                 .put(
-                    "properties",
-                    JSONObject()
-                        .put(
-                            "action",
-                            JSONObject()
-                                .put("type", "STRING")
-                                .put("enum", JSONArray().put("CLICK").put("WAIT")),
-                        )
-                        .put("x", JSONObject().put("type", "INTEGER"))
-                        .put("y", JSONObject().put("type", "INTEGER"))
-                        .put("reason", JSONObject().put("type", "STRING")),
-                )
-                .put(
-                    "required",
-                    JSONArray().put("action").put("x").put("y").put("reason"),
+                    "propertyOrdering",
+                    JSONArray()
+                        .put("has_gate_arrows")
+                        .put("left_gate")
+                        .put("right_gate")
+                        .put("action")
+                        .put("x")
+                        .put("y")
+                        .put("reason"),
                 )
 
         val generationConfig =
@@ -224,10 +310,16 @@ object VlmClient {
                 .put("responseMimeType", "application/json")
                 .put("responseSchema", responseSchema)
 
+        // Disable hidden thinking tokens on Gemini Flash models for fast click latency.
+        if (modelName.contains("flash", ignoreCase = true)) {
+            generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
+
         return JSONObject()
             .put(
                 "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))),
+                JSONObject()
+                    .put("parts", JSONArray().put(JSONObject().put("text", fullSystemInstruction))),
             )
             .put(
                 "contents",
@@ -250,8 +342,10 @@ object VlmClient {
             """
             $systemPrompt
 
-            ФОРМАТ ОТВЕТА (строго один JSON-объект без пояснений и без markdown):
-            {"action":"CLICK" или "WAIT","x":целое 0..1000,"y":целое 0..1000,"reason":"кратко на русском до 40 символов"}
+            $CHAIN_OF_THOUGHT_PROTOCOL_RULE
+
+            ФОРМАТ ОТВЕТА (строго один JSON-объект с полями в указанном порядке, без markdown):
+            {"has_gate_arrows":true/false,"left_gate":"DIAMOND"|"ORANGE"|"GOLD"|"PURPLE"|"NONE","right_gate":"DIAMOND"|"ORANGE"|"GOLD"|"PURPLE"|"NONE","action":"CLICK"|"WAIT","x":0..1000,"y":0..1000,"reason":"кратко на русском до 40 символов"}
             """.trimIndent()
 
         val userContent: Any =
@@ -280,6 +374,39 @@ object VlmClient {
             .put("temperature", 0.1)
             .put("max_tokens", 256)
             .put("messages", messages)
+    }
+
+    internal fun parseAvailableGeminiModels(responseBody: String): List<String> {
+        return try {
+            val root = JSONObject(responseBody)
+            val modelsArray = root.optJSONArray("models") ?: return emptyList()
+            val result = LinkedHashSet<String>()
+            for (i in 0 until modelsArray.length()) {
+                val item = modelsArray.optJSONObject(i) ?: continue
+                val rawName = item.optString("name", "").trim()
+                val cleanName = rawName.removePrefix("models/")
+                if (!cleanName.contains("gemini", ignoreCase = true)) continue
+
+                val methods = item.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGenerateContent = false
+                for (m in 0 until methods.length()) {
+                    if (methods.optString(m, "") == "generateContent") {
+                        supportsGenerateContent = true
+                        break
+                    }
+                }
+                if (supportsGenerateContent && cleanName.isNotBlank()) {
+                    result.add(cleanName)
+                }
+            }
+            result.sortedWith(
+                compareByDescending<String> { it.contains("flash", ignoreCase = true) }
+                    .thenBy { it }
+            )
+        } catch (ex: Exception) {
+            Log.w(TAG, "Failed to parse Google models list", ex)
+            emptyList()
+        }
     }
 
     internal fun parseGeminiResponseBody(responseBody: String): VlmResponse {
@@ -344,8 +471,9 @@ object VlmClient {
     }
 
     /**
-     * Parses a model JSON payload (`{"action":"CLICK"|"WAIT","x":0..1000,"y":0..1000,"reason":"..."}`),
-     * tolerating optional markdown code fences or surrounding prose.
+     * Parses chain-of-thought VLM JSON (`has_gate_arrows`, `left_gate`, `right_gate`,
+     * `action`, `x`, `y`, `reason`). Enforces the gate rule even if a model mistakenly emits
+     * `WAIT` while `has_gate_arrows == true` and at least one gate rank was recognized.
      */
     fun parseActionJson(rawText: String): VlmResponse {
         val jsonSubstring = extractJsonObjectString(rawText)
@@ -353,6 +481,9 @@ object VlmClient {
 
         return try {
             val obj = JSONObject(jsonSubstring)
+            val hasGateArrows = obj.optBoolean("has_gate_arrows", false)
+            val leftGate = obj.optString("left_gate", "NONE").trim().uppercase()
+            val rightGate = obj.optString("right_gate", "NONE").trim().uppercase()
             val action = obj.optString("action", "WAIT").trim().uppercase()
             val rawReason = obj.optString("reason", "").trim().replace('\n', ' ')
             val cleanReason = rawReason.take(MAX_REASON_LENGTH)
@@ -360,11 +491,38 @@ object VlmClient {
             if (action == "CLICK") {
                 val normX = obj.optDouble("x", -1.0).roundToInt().coerceIn(0, 1000)
                 val normY = obj.optDouble("y", -1.0).roundToInt().coerceIn(0, 1000)
+                val finalReason =
+                    cleanReason.ifBlank {
+                        buildGateComparisonReason(leftGate, rightGate) ?: "Клик"
+                    }
                 VlmResponse.Click(
                     normX = normX,
                     normY = normY,
-                    reason = cleanReason.ifBlank { "Клик" },
+                    reason = finalReason.take(MAX_REASON_LENGTH),
                 )
+            } else if (hasGateArrows) {
+                val leftRank = gateRank(leftGate)
+                val rightRank = gateRank(rightGate)
+                if (leftRank > 0 || rightRank > 0) {
+                    val chooseLeft = leftRank >= rightRank
+                    val rawX = obj.optDouble("x", -1.0).roundToInt()
+                    val rawY = obj.optDouble("y", -1.0).roundToInt()
+                    val hasValidCoords = rawX in 1..999 && rawY in 1..999
+                    val targetX =
+                        if (hasValidCoords) rawX
+                        else if (chooseLeft) DEFAULT_LEFT_GATE_NORM_X else DEFAULT_RIGHT_GATE_NORM_X
+                    val targetY = if (hasValidCoords) rawY else DEFAULT_GATE_NORM_Y
+                    val summary =
+                        buildGateComparisonReason(leftGate, rightGate)
+                            ?: cleanReason.ifBlank { "Выбор врат" }
+                    VlmResponse.Click(
+                        normX = targetX,
+                        normY = targetY,
+                        reason = summary.take(MAX_REASON_LENGTH),
+                    )
+                } else {
+                    VlmResponse.Wait(reason = cleanReason.ifBlank { "Ожидание" })
+                }
             } else {
                 VlmResponse.Wait(reason = cleanReason.ifBlank { "Ожидание" })
             }
@@ -388,6 +546,70 @@ object VlmClient {
         return cleaned.substring(start, end + 1)
     }
 
+    private fun executeAnalyzeAttempt(
+        config: VlmConfig,
+        apiKey: String,
+        base64Jpeg: String,
+    ): VlmResponse {
+        val requestSpec =
+            try {
+                if (config.isGemini) {
+                    buildGeminiAnalyzeRequest(config, apiKey, base64Jpeg)
+                } else {
+                    buildOpenAiAnalyzeRequest(config, apiKey, base64Jpeg)
+                }
+            } catch (ex: Exception) {
+                return VlmResponse.Error(
+                    code = -2,
+                    message = ex.message ?: "Неверный URL/конфиг",
+                )
+            }
+
+        val httpResult = executePostJson(requestSpec)
+        if (!httpResult.isSuccess) {
+            val parsedErr = extractApiErrorMessage(httpResult.body)
+            return VlmResponse.Error(
+                code = httpResult.code,
+                message = parsedErr ?: httpResult.fallbackError,
+            )
+        }
+
+        return if (config.isGemini) {
+            parseGeminiResponseBody(httpResult.body)
+        } else {
+            parseOpenAiResponseBody(httpResult.body)
+        }
+    }
+
+    private fun gateRank(tier: String): Int =
+        when (tier) {
+            "DIAMOND" -> 4
+            "ORANGE" -> 3
+            "GOLD" -> 2
+            "PURPLE" -> 1
+            else -> 0
+        }
+
+    private fun gateLabelRu(tier: String): String =
+        when (tier) {
+            "DIAMOND" -> "Перламутровые"
+            "ORANGE" -> "Оранжевые"
+            "GOLD" -> "Золотые"
+            "PURPLE" -> "Фиолетовые"
+            else -> ""
+        }
+
+    private fun buildGateComparisonReason(leftGate: String, rightGate: String): String? {
+        val lRank = gateRank(leftGate)
+        val rRank = gateRank(rightGate)
+        if (lRank == 0 && rRank == 0) return null
+        val winner = if (lRank >= rRank) leftGate else rightGate
+        val loser = if (lRank >= rRank) rightGate else leftGate
+        val wLabel = gateLabelRu(winner)
+        val lLabel = gateLabelRu(loser)
+        return if (lLabel.isNotEmpty()) "$wLabel > $lLabel" else wLabel
+    }
+
     private fun buildGeminiAnalyzeRequest(
         config: VlmConfig,
         apiKey: String,
@@ -399,10 +621,11 @@ object VlmClient {
         val fullUrl = "$endpoint/$model:generateContent?key=$encodedKey"
         val payload =
             buildGeminiRequestPayload(
+                modelName = model,
                 systemPrompt = config.effectiveSystemPrompt,
                 base64Jpeg = base64Jpeg,
                 userText =
-                    "Проанализируй текущий скриншот экрана игры и верни JSON с action (CLICK или WAIT), координатами x, y (0..1000) и кратким reason на русском до 40 символов.",
+                    "Проанализируй текущий скриншот экрана игры: сначала заполни has_gate_arrows, left_gate, right_gate, затем action (CLICK или WAIT), координаты x, y (0..1000) и краткий reason на русском до 40 символов.",
             )
         return HttpPostSpec(
             url = fullUrl,
@@ -418,7 +641,9 @@ object VlmClient {
         val fullUrl = "$endpoint/$model:generateContent?key=$encodedKey"
         val payload =
             buildGeminiRequestPayload(
-                systemPrompt = "Ответь строго JSON: {\"action\":\"WAIT\",\"x\":0,\"y\":0,\"reason\":\"OK\"}",
+                modelName = model,
+                systemPrompt =
+                    "Ответь строго JSON: {\"has_gate_arrows\":false,\"left_gate\":\"NONE\",\"right_gate\":\"NONE\",\"action\":\"WAIT\",\"x\":0,\"y\":0,\"reason\":\"OK\"}",
                 base64Jpeg = null,
                 userText = "Ping",
             )
@@ -441,7 +666,7 @@ object VlmClient {
                 systemPrompt = config.effectiveSystemPrompt,
                 base64Jpeg = base64Jpeg,
                 userText =
-                    "Проанализируй текущий скриншот экрана игры и верни JSON с action (CLICK или WAIT), координатами x, y (0..1000) и кратким reason на русском до 40 символов.",
+                    "Проанализируй текущий скриншот экрана игры и верни JSON с полями has_gate_arrows, left_gate, right_gate, action, x, y, reason.",
             )
         return HttpPostSpec(
             url = endpoint,
@@ -461,7 +686,8 @@ object VlmClient {
         val payload =
             buildOpenAiRequestPayload(
                 modelName = config.effectiveModelName,
-                systemPrompt = "Верни JSON: {\"action\":\"WAIT\",\"x\":0,\"y\":0,\"reason\":\"OK\"}",
+                systemPrompt =
+                    "Верни JSON: {\"has_gate_arrows\":false,\"left_gate\":\"NONE\",\"right_gate\":\"NONE\",\"action\":\"WAIT\",\"x\":0,\"y\":0,\"reason\":\"OK\"}",
                 base64Jpeg = null,
                 userText = "Ping",
             )
@@ -480,10 +706,70 @@ object VlmClient {
 
     private fun validateHttpUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim()
-        require(trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+        require(
+            trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true)
+        ) {
             "Endpoint должен начинаться с https://"
         }
         return trimmed
+    }
+
+    private fun executeGetJson(urlString: String): HttpResult {
+        var connection: HttpURLConnection? = null
+        return try {
+            val url = URL(urlString)
+            connection =
+                (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    doInput = true
+                    useCaches = false
+                    setRequestProperty("Accept", "application/json")
+                }
+
+            val code = connection.responseCode
+            val stream =
+                if (code in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream
+                }
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            HttpResult(
+                code = code,
+                body = body,
+                isSuccess = code in 200..299,
+                fallbackError = "HTTP $code",
+            )
+        } catch (timeout: SocketTimeoutException) {
+            Log.w(TAG, "VLM GET request timed out")
+            HttpResult(
+                code = ERROR_CODE_TIMEOUT,
+                body = "",
+                isSuccess = false,
+                fallbackError = "Таймаут сети",
+            )
+        } catch (io: IOException) {
+            Log.w(TAG, "VLM GET network I/O error: ${io.javaClass.simpleName}")
+            HttpResult(
+                code = -11,
+                body = "",
+                isSuccess = false,
+                fallbackError = io.localizedMessage?.take(50) ?: "Ошибка сети",
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unexpected VLM GET error: ${t.javaClass.simpleName}")
+            HttpResult(
+                code = -12,
+                body = "",
+                isSuccess = false,
+                fallbackError = t.localizedMessage?.take(50) ?: "Сбой запроса",
+            )
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     private fun executePostJson(spec: HttpPostSpec): HttpResult {
@@ -523,7 +809,12 @@ object VlmClient {
             )
         } catch (timeout: SocketTimeoutException) {
             Log.w(TAG, "VLM request timed out")
-            HttpResult(code = -10, body = "", isSuccess = false, fallbackError = "Таймаут сети")
+            HttpResult(
+                code = ERROR_CODE_TIMEOUT,
+                body = "",
+                isSuccess = false,
+                fallbackError = "Таймаут сети",
+            )
         } catch (io: IOException) {
             Log.w(TAG, "VLM network I/O error: ${io.javaClass.simpleName}")
             HttpResult(

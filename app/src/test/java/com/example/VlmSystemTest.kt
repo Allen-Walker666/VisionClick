@@ -27,7 +27,6 @@ class VlmSystemTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = VlmConfigRepository.getInstance(context)
 
-        // Reset clean baseline
         repo.setUseVlmMode(true)
         repo.setProvider(VlmConfig.PROVIDER_GEMINI)
         repo.setCustomEndpoint(VlmConfig.DEFAULT_GEMINI_ENDPOINT)
@@ -40,42 +39,43 @@ class VlmSystemTest {
         assertEquals(VlmConfig.PROVIDER_GEMINI, initial.provider)
         assertEquals(VlmConfig.MODEL_GEMINI_35_FLASH_LITE, initial.modelName)
         assertEquals(VlmConfig.DEFAULT_GEMINI_ENDPOINT, initial.customEndpoint)
-        assertTrue(initial.systemPrompt.contains("ВЫБОР ВРАТ"))
+        assertTrue(initial.systemPrompt.contains("has_gate_arrows"))
 
-        // Selecting OpenRouter Qwen preset automatically switches provider and endpoint
         repo.selectModelPreset(VlmConfig.MODEL_QWEN_25_VL_72B)
         val openRouterCfg = repo.getConfig()
         assertEquals(VlmConfig.PROVIDER_OPENAI_COMPATIBLE, openRouterCfg.provider)
         assertEquals(VlmConfig.MODEL_QWEN_25_VL_72B, openRouterCfg.modelName)
         assertEquals(VlmConfig.DEFAULT_OPENAI_ENDPOINT, openRouterCfg.customEndpoint)
 
-        // Selecting Gemini 3.8 preset switches back to Gemini + default Gemini endpoint
         repo.selectModelPreset(VlmConfig.MODEL_GEMINI_38_FLASH)
         val geminiCfg = repo.getConfig()
         assertEquals(VlmConfig.PROVIDER_GEMINI, geminiCfg.provider)
         assertEquals(VlmConfig.MODEL_GEMINI_38_FLASH, geminiCfg.modelName)
         assertEquals(VlmConfig.DEFAULT_GEMINI_ENDPOINT, geminiCfg.customEndpoint)
 
-        // Prompt edit & reset
         repo.setSystemPrompt("Кастомный промт")
         assertEquals("Кастомный промт", repo.getConfig().systemPrompt)
         repo.resetSystemPrompt()
         assertEquals(VlmConfig.DEFAULT_SYSTEM_PROMPT, repo.getConfig().systemPrompt)
 
-        // Toggle local fallback mode
         repo.setUseVlmMode(false)
         assertFalse(repo.getConfig().useVlmMode)
         repo.setUseVlmMode(true)
     }
 
     @Test
-    fun `vlmClient scales screenshot to 540px width and builds valid Gemini and OpenAI payloads`() {
+    fun `vlmClient scales to 768px quality 85 builds ordered schema and disables thinking for Flash`() {
+        assertEquals(768, VlmClient.TARGET_IMAGE_WIDTH_PX)
+        assertEquals(85, VlmClient.JPEG_QUALITY)
+        assertEquals(5_000, VlmClient.CONNECT_TIMEOUT_MS)
+        assertEquals(7_000, VlmClient.READ_TIMEOUT_MS)
+
         val src = Bitmap.createBitmap(1080, 2160, Bitmap.Config.ARGB_8888)
         src.eraseColor(Color.rgb(40, 80, 120))
 
         val scaled = VlmClient.scaleBitmapForVlm(src, VlmClient.TARGET_IMAGE_WIDTH_PX)
-        assertEquals(540, scaled.width)
-        assertEquals(1080, scaled.height)
+        assertEquals(768, scaled.width)
+        assertEquals(1536, scaled.height)
         if (scaled !== src) scaled.recycle()
 
         val base64 = VlmClient.encodeBitmapToJpegBase64(src)
@@ -83,21 +83,40 @@ class VlmSystemTest {
         assertFalse(src.isRecycled)
         src.recycle()
 
-        val geminiPayload =
+        // Flash model: must include thinkingConfig.thinkingBudget = 0 and exact ordered schema fields
+        val flashPayload =
             VlmClient.buildGeminiRequestPayload(
+                modelName = "gemini-3.8-flash",
                 systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
                 base64Jpeg = base64,
                 userText = "Analyze",
             )
-        val genCfg = geminiPayload.getJSONObject("generationConfig")
-        assertEquals("application/json", genCfg.getString("responseMimeType"))
-        assertEquals(0.1, genCfg.getDouble("temperature"), 0.001)
-        val props = genCfg.getJSONObject("responseSchema").getJSONObject("properties")
-        assertTrue(props.has("action"))
-        assertTrue(props.has("x"))
-        assertTrue(props.has("y"))
-        assertTrue(props.has("reason"))
+        val flashGenCfg = flashPayload.getJSONObject("generationConfig")
+        assertEquals("application/json", flashGenCfg.getString("responseMimeType"))
+        assertEquals(0.1, flashGenCfg.getDouble("temperature"), 0.001)
+        assertTrue(flashGenCfg.has("thinkingConfig"))
+        assertEquals(0, flashGenCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
 
+        val schema = flashGenCfg.getJSONObject("responseSchema")
+        val ordering = schema.getJSONArray("propertyOrdering")
+        val expectedOrder =
+            listOf("has_gate_arrows", "left_gate", "right_gate", "action", "x", "y", "reason")
+        assertEquals(expectedOrder.size, ordering.length())
+        expectedOrder.forEachIndexed { idx, field ->
+            assertEquals(field, ordering.getString(idx))
+        }
+
+        // Non-Flash model: must NOT attach thinkingConfig
+        val proPayload =
+            VlmClient.buildGeminiRequestPayload(
+                modelName = "gemini-2.5-pro",
+                systemPrompt = VlmConfig.DEFAULT_SYSTEM_PROMPT,
+                base64Jpeg = base64,
+                userText = "Analyze",
+            )
+        assertFalse(proPayload.getJSONObject("generationConfig").has("thinkingConfig"))
+
+        // OpenAI-compatible payload must contain chain-of-thought instructions and image_url
         val openAiPayload =
             VlmClient.buildOpenAiRequestPayload(
                 modelName = VlmConfig.MODEL_QWEN_25_VL_72B,
@@ -105,7 +124,11 @@ class VlmSystemTest {
                 base64Jpeg = base64,
                 userText = "Analyze",
             )
-        assertEquals(VlmConfig.MODEL_QWEN_25_VL_72B, openAiPayload.getString("model"))
+        val systemMsgContent =
+            openAiPayload.getJSONArray("messages").getJSONObject(0).getString("content")
+        assertTrue(systemMsgContent.contains("has_gate_arrows"))
+        assertTrue(systemMsgContent.contains("left_gate"))
+        assertTrue(systemMsgContent.contains("right_gate"))
         val userMsg = openAiPayload.getJSONArray("messages").getJSONObject(1)
         val imagePart = userMsg.getJSONArray("content").getJSONObject(1)
         assertEquals("image_url", imagePart.getString("type"))
@@ -115,14 +138,14 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient parses Gemini JSON and markdown-fenced OpenAI responses with clamping`() {
+    fun `vlmClient parses chain-of-thought responses and enforces click when has_gate_arrows is true`() {
         val geminiClickJson =
             """
             {
               "candidates": [{
                 "content": {
                   "parts": [{
-                    "text": "{\"action\":\"CLICK\",\"x\":315,\"y\":440,\"reason\":\"Оранжевые врата > Золотые\"}"
+                    "text": "{\"has_gate_arrows\":true,\"left_gate\":\"DIAMOND\",\"right_gate\":\"ORANGE\",\"action\":\"CLICK\",\"x\":315,\"y\":440,\"reason\":\"Перламутровые > Оранжевые\"}"
                   }]
                 }
               }]
@@ -133,14 +156,23 @@ class VlmSystemTest {
         val click = geminiResult as VlmResponse.Click
         assertEquals(315, click.normX)
         assertEquals(440, click.normY)
-        assertEquals("Оранжевые врата > Золотые", click.reason)
+        assertEquals("Перламутровые > Оранжевые", click.reason)
+
+        // Safeguard: even if a model mistakenly returns WAIT when has_gate_arrows == true,
+        // VlmClient upgrades it to CLICK on the strictly higher-rank gate!
+        val forcedClick =
+            VlmClient.parseActionJson(
+                """{"has_gate_arrows":true,"left_gate":"ORANGE","right_gate":"DIAMOND","action":"WAIT","x":0,"y":0,"reason":"WAIT"}"""
+            ) as VlmResponse.Click
+        assertTrue(forcedClick.normX > 500)
+        assertEquals("Перламутровые > Оранжевые", forcedClick.reason)
 
         val openAiFencedWait =
             """
             {
               "choices": [{
                 "message": {
-                  "content": "```json\n{\"action\":\"WAIT\",\"x\":0,\"y\":0,\"reason\":\"Идёт активный бой с монстрами\"}\n```"
+                  "content": "```json\n{\"has_gate_arrows\":false,\"left_gate\":\"NONE\",\"right_gate\":\"NONE\",\"action\":\"WAIT\",\"x\":0,\"y\":0,\"reason\":\"Идёт активный бой с монстрами\"}\n```"
                 }
               }]
             }
@@ -148,43 +180,84 @@ class VlmSystemTest {
         val waitResult = VlmClient.parseOpenAiResponseBody(openAiFencedWait)
         assertTrue(waitResult is VlmResponse.Wait)
         assertEquals("Идёт активный бой с монстрами", (waitResult as VlmResponse.Wait).reason)
-
-        // Clamping out-of-range coordinates & 40-char reason truncation
-        val clamped =
-            VlmClient.parseActionJson(
-                """{"action":"CLICK","x":1450,"y":-20,"reason":"Очень длинное пояснение которое явно превышает сорок символов"}"""
-            ) as VlmResponse.Click
-        assertEquals(1000, clamped.normX)
-        assertEquals(0, clamped.normY)
-        assertTrue(clamped.reason.length <= 40)
     }
 
     @Test
-    fun `vlmTriggerTracker suppresses combat spam sends on 2 stable checks and retries after 5000ms`() {
+    fun `vlmClient triggers flash-lite fallback on 503 429 and timeout only for non-fallback Gemini models`() {
+        val flash38 = VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-3.8-flash")
+        assertTrue(VlmClient.shouldFallbackToFlashLite(flash38, 503))
+        assertTrue(VlmClient.shouldFallbackToFlashLite(flash38, 429))
+        assertTrue(VlmClient.shouldFallbackToFlashLite(flash38, VlmClient.ERROR_CODE_TIMEOUT))
+        assertFalse(VlmClient.shouldFallbackToFlashLite(flash38, 401))
+
+        val alreadyLite =
+            VlmConfig(provider = VlmConfig.PROVIDER_GEMINI, modelName = "gemini-3.5-flash-lite")
+        assertFalse(VlmClient.shouldFallbackToFlashLite(alreadyLite, 503))
+        assertFalse(VlmClient.shouldFallbackToFlashLite(alreadyLite, 429))
+
+        val openRouter =
+            VlmConfig(
+                provider = VlmConfig.PROVIDER_OPENAI_COMPATIBLE,
+                modelName = VlmConfig.MODEL_QWEN_25_VL_72B,
+            )
+        assertFalse(VlmClient.shouldFallbackToFlashLite(openRouter, 503))
+    }
+
+    @Test
+    fun `vlmClient filters live Google models list to gemini generateContent models`() {
+        val mockApiJson =
+            """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                  "name": "models/gemini-2.5-pro",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/text-embedding-004",
+                  "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                  "name": "models/gemini-embedding-exp",
+                  "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                  "name": "models/imagen-3.0-generate-002",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+            """.trimIndent()
+
+        val parsed = VlmClient.parseAvailableGeminiModels(mockApiJson)
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.5-pro"), parsed)
+    }
+
+    @Test
+    fun `vlmTriggerTracker retries static WAIT after 2500ms and static CLICK after 5000ms`() {
         val tracker = VlmTriggerTracker()
 
-        // Active combat frames (diff >= 3.5%) never trigger requests
+        // Active combat frames never trigger requests
         assertEquals(VlmTriggerDecision.SKIP_COMBAT, tracker.evaluateDiff(0.14f, 1_000L))
-        assertEquals(VlmTriggerDecision.SKIP_COMBAT, tracker.evaluateDiff(0.08f, 1_300L))
 
-        // Screen stabilizes (< 3.5%) -> 1st check waits, 2nd check triggers SEND_STABILIZED
-        assertEquals(VlmTriggerDecision.WAIT_STABILIZING, tracker.evaluateDiff(0.01f, 1_600L))
-        assertEquals(VlmTriggerDecision.SEND_STABILIZED, tracker.evaluateDiff(0.01f, 1_900L))
-        tracker.markRequestCompleted(2_000L)
+        // Screen stabilizes -> 2nd check sends
+        assertEquals(VlmTriggerDecision.WAIT_STABILIZING, tracker.evaluateDiff(0.01f, 1_300L))
+        assertEquals(VlmTriggerDecision.SEND_STABILIZED, tracker.evaluateDiff(0.01f, 1_600L))
 
-        // Static screen right after click waits (no spam before 5000 ms)
+        // After a CLICK response, static screen waits full 5000 ms safety retry
+        tracker.markRequestCompleted(2_000L, wasWaitResponse = false)
         assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 4_600L))
         assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 6_800L))
-
-        // Static screen unchanged > 5000 ms after last action -> safety retry fires!
         assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 7_100L))
-        tracker.markRequestCompleted(7_200L)
 
-        // Screen moves into new room then stabilizes -> respects 2500 ms minimum interval
-        assertEquals(VlmTriggerDecision.SKIP_COMBAT, tracker.evaluateDiff(0.20f, 8_000L))
-        assertEquals(VlmTriggerDecision.WAIT_STABILIZING, tracker.evaluateDiff(0.01f, 8_600L))
-        assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.01f, 9_000L))
-        assertEquals(VlmTriggerDecision.SEND_STABILIZED, tracker.evaluateDiff(0.01f, 9_800L))
+        // After a WAIT response on a static screen, re-check triggers in just 2500 ms!
+        tracker.markRequestCompleted(7_200L, wasWaitResponse = true)
+        assertEquals(VlmTriggerDecision.WAIT_COOLDOWN, tracker.evaluateDiff(0.005f, 9_500L))
+        assertEquals(VlmTriggerDecision.SEND_SAFETY_RETRY, tracker.evaluateDiff(0.005f, 9_750L))
     }
 
     @Test

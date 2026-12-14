@@ -200,4 +200,8 @@
     <string name="vlm_status_wait_reason">VLM: %1$s</string>
     <string name="vlm_status_click_reason">VLM: %1$s</string>
     <string name="vlm_prompt_reset_snackbar">Промт сброшен к стандартному</string>
+    <string name="vlm_action_fetch_models">Обновить список моделей</string>
+    <string name="vlm_models_loading">Загрузка списка моделей…</string>
+    <string name="vlm_models_loaded_label">Доступные модели Gemini (%1$d)</string>
+    <string name="vlm_models_empty">Подходящие модели Gemini не найдены</string>
 </resources>

@@ -11,6 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -38,6 +41,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -74,15 +78,28 @@ sealed interface VlmTestUiState {
     data class Error(val message: String) : VlmTestUiState
 }
 
+/**
+ * UI state for fetching available Google Gemini models via the configured API key.
+ */
+data class VlmModelsUiState(
+    val isLoading: Boolean = false,
+    val models: List<String> = emptyList(),
+    val errorMessage: String? = null,
+    val hasLoaded: Boolean = false,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VlmSettingsCard(
     vlmConfig: VlmConfig,
     testState: VlmTestUiState,
+    modelsState: VlmModelsUiState,
     onToggleUseVlm: (Boolean) -> Unit,
     onProviderChange: (String) -> Unit,
     onApiKeyChange: (String) -> Unit,
     onModelNameChange: (String) -> Unit,
     onSelectModelPreset: (String) -> Unit,
+    onFetchAvailableModels: () -> Unit,
     onEndpointChange: (String) -> Unit,
     onSystemPromptChange: (String) -> Unit,
     onResetPrompt: () -> Unit,
@@ -339,6 +356,151 @@ fun VlmSettingsCard(
                                         Modifier.heightIn(min = 48.dp)
                                             .testTag("vlm_preset_$preset"),
                                 )
+                            }
+                        }
+
+                        // Live Google Gemini models fetcher button + selectable models list
+                        OutlinedButton(
+                            onClick = onFetchAvailableModels,
+                            enabled = !modelsState.isLoading,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                                ),
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("vlm_fetch_models_button"),
+                        ) {
+                            if (modelsState.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.vlm_models_loading),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudDownload,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.vlm_action_fetch_models),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                        }
+
+                        modelsState.errorMessage?.let { fetchError ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                border =
+                                    BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.35f),
+                                    ),
+                                modifier =
+                                    Modifier.fillMaxWidth().testTag("vlm_models_error"),
+                            ) {
+                                Row(
+                                    modifier =
+                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = fetchError,
+                                        style = MonoChipTextStyle,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (modelsState.hasLoaded && modelsState.errorMessage == null) {
+                            if (modelsState.models.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.vlm_models_empty),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    border =
+                                        BorderStroke(
+                                            1.dp,
+                                            MaterialTheme.colorScheme.outlineVariant,
+                                        ),
+                                    modifier =
+                                        Modifier.fillMaxWidth().testTag("vlm_fetched_models_list"),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text =
+                                                stringResource(
+                                                    R.string.vlm_models_loaded_label,
+                                                    modelsState.models.size,
+                                                ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            modelsState.models.forEach { fetchedModel ->
+                                                val isSelected =
+                                                    vlmConfig.modelName.trim() == fetchedModel
+                                                FilterChip(
+                                                    selected = isSelected,
+                                                    onClick = { onSelectModelPreset(fetchedModel) },
+                                                    label = {
+                                                        Text(
+                                                            text = fetchedModel,
+                                                            style = MonoChipTextStyle,
+                                                            maxLines = 1,
+                                                        )
+                                                    },
+                                                    colors =
+                                                        FilterChipDefaults.filterChipColors(
+                                                            selectedContainerColor =
+                                                                MaterialTheme.colorScheme.primary
+                                                                    .copy(alpha = 0.20f),
+                                                            selectedLabelColor =
+                                                                MaterialTheme.colorScheme.primary,
+                                                        ),
+                                                    modifier =
+                                                        Modifier.heightIn(min = 48.dp)
+                                                            .testTag("vlm_fetched_$fetchedModel"),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
