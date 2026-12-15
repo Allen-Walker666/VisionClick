@@ -869,8 +869,13 @@ class ScreenMonitorService : Service() {
                     wasWaitResponse = false,
                     wasArrowTrigger = wasArrowTrigger,
                 )
-                val realX = (response.normX.coerceIn(0, 1000) / 1000f) * realScreenWidth.coerceAtLeast(1)
-                val realY = (response.normY.coerceIn(0, 1000) / 1000f) * realScreenHeight.coerceAtLeast(1)
+                val (realX, realY) =
+                    VlmClient.mapNormalizedCoordsToScreen(
+                        normX = response.normX,
+                        normY = response.normY,
+                        screenWidth = realScreenWidth,
+                        screenHeight = realScreenHeight,
+                    )
                 val vlmLabel = getString(R.string.vlm_status_click_reason, response.reason)
 
                 val accessibilityService = SmartClickAccessibilityService.instance

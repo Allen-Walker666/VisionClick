@@ -76,19 +76,28 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient scales to 640px quality 75 uses VPN timeouts and disables thinking except lite and pro`() {
-        assertEquals(640, VlmClient.TARGET_IMAGE_WIDTH_PX)
-        assertEquals(75, VlmClient.JPEG_QUALITY)
+    fun `vlmClient crops top 70 percent scales to 480px quality 62 uses 12s readTimeout and remaps Y`() {
+        assertEquals(0.70f, VlmClient.CROP_TOP_HEIGHT_FRACTION, 0.0001f)
+        assertEquals(480, VlmClient.TARGET_IMAGE_WIDTH_PX)
+        assertEquals(62, VlmClient.JPEG_QUALITY)
         assertEquals(5_000, VlmClient.CONNECT_TIMEOUT_MS)
-        assertEquals(8_500, VlmClient.READ_TIMEOUT_MS)
+        assertEquals(12_000, VlmClient.READ_TIMEOUT_MS)
 
-        val src = Bitmap.createBitmap(1080, 2160, Bitmap.Config.ARGB_8888)
+        val src = Bitmap.createBitmap(1080, 2000, Bitmap.Config.ARGB_8888)
         src.eraseColor(Color.rgb(40, 80, 120))
 
-        val scaled = VlmClient.scaleBitmapForVlm(src, VlmClient.TARGET_IMAGE_WIDTH_PX)
-        assertEquals(640, scaled.width)
-        assertEquals(1280, scaled.height)
-        if (scaled !== src) scaled.recycle()
+        // Top 70% of 2000px = 1400px; scaled to 480px width => 480 x 622
+        val croppedScaled = VlmClient.cropAndScaleBitmapForVlm(src)
+        assertEquals(480, croppedScaled.width)
+        assertEquals(622, croppedScaled.height)
+        if (croppedScaled !== src) croppedScaled.recycle()
+
+        val (mappedX, mappedY) = VlmClient.mapNormalizedCoordsToScreen(500, 1000, 1080, 2000)
+        assertEquals(540f, mappedX, 0.1f)
+        assertEquals(1400f, mappedY, 0.1f)
+        val (gateX, gateY) = VlmClient.mapNormalizedCoordsToScreen(300, 600, 1080, 2000)
+        assertEquals(324f, gateX, 0.1f)
+        assertEquals(840f, gateY, 0.1f)
 
         val base64 = VlmClient.encodeBitmapToJpegBase64(src)
         assertTrue(base64.isNotBlank())
@@ -217,13 +226,13 @@ class VlmSystemTest {
     }
 
     @Test
-    fun `vlmClient rotates API keys on HTTP 429 without model fallback and falls back only on 503 or timeout`() {
+    fun `vlmClient rotates API keys on HTTP 429 and falls back strictly on HTTP 503 only`() {
         VlmLogger.clear()
         VlmClient.resetActiveKeyIndexForTesting()
 
-        // Fallback errors: ONLY 503 and timeout (NOT 429, NOT 400)
+        // Fallback errors: STRICTLY HTTP 503 ONLY (NOT timeout, NOT 429, NOT 400)
         assertTrue(VlmClient.isFallbackError(503))
-        assertTrue(VlmClient.isFallbackError(VlmClient.ERROR_CODE_TIMEOUT))
+        assertFalse(VlmClient.isFallbackError(VlmClient.ERROR_CODE_TIMEOUT))
         assertFalse(VlmClient.isFallbackError(429))
         assertFalse(VlmClient.isFallbackError(400))
         assertFalse(VlmClient.isFallbackError(401))
@@ -286,7 +295,22 @@ class VlmSystemTest {
         assertTrue(single429 is VlmResponse.Error && single429.code == 429)
         assertEquals(listOf("gemini-4-hydrogen" to "onlyKey"), singleKeyAttempts)
 
-        // 3) HTTP 503: keeps same key and performs single model fallback to gemini-flash-latest
+        // 3) SocketTimeoutException: returns timeout immediately with NO fallback retry!
+        val timeoutAttempts = mutableListOf<Pair<String, String>>()
+        val timeoutResult =
+            VlmClient.executeWithKeyRotationAndFallback(
+                config = hydrogenCfg,
+                keys = listOf("keyA", "keyB"),
+            ) { cfg, key ->
+                timeoutAttempts.add(cfg.effectiveModelName to key)
+                VlmResponse.Error(VlmClient.ERROR_CODE_TIMEOUT, "Timeout")
+            }
+        assertTrue(
+            timeoutResult is VlmResponse.Error && timeoutResult.code == VlmClient.ERROR_CODE_TIMEOUT
+        )
+        assertEquals(listOf("gemini-4-hydrogen" to "keyA"), timeoutAttempts)
+
+        // 4) HTTP 503: keeps same key and performs single model fallback to gemini-flash-latest
         VlmLogger.clear()
         val fallbackAttempts = mutableListOf<Pair<String, String>>()
         val fallbackResult =
@@ -298,7 +322,7 @@ class VlmSystemTest {
                 if (cfg.effectiveModelName == "gemini-4-hydrogen") {
                     VlmResponse.Error(503, "Overloaded")
                 } else {
-                    VlmResponse.Click(300, 440, "Перламутровые > Золотые")
+                    VlmResponse.Click(300, 600, "Перламутровые > Золотые")
                 }
             }
         assertTrue(fallbackResult is VlmResponse.Click)
@@ -386,24 +410,33 @@ class VlmSystemTest {
         val gridWhite = VlmTriggerTracker.sampleFrameGrid(white)
         assertEquals(1f, VlmTriggerTracker.computeGridDiffRatio(gridBase, gridWhite), 0.0001f)
 
-        // 3) Yellow gate arrows ▼ on only LEFT side must NOT trigger instant dispatch
+        // 3) Yellow gate arrows ▼ on only LEFT zone (X 18%..40%, Y 30%..38%) must NOT trigger
         val brightYellow = Color.rgb(255, 220, 20) // Hue ~51, Sat ~0.92, Val = 1.0
         val leftOnlyArrows = createFilledBitmap(200, 400, Color.BLACK)
-        for (y in 130 until 140) {
-            for (x in 55 until 65) { // 100 yellow px in left half (X 27.5%..32.5%, Y 32.5%..35%)
+        for (y in 130 until 136) {
+            for (x in 54 until 60) { // 36 yellow px (within 12..90) in left zone (X 27%..30%, Y 32.5%..34%)
                 leftOnlyArrows.setPixel(x, y, brightYellow)
             }
         }
         assertFalse(VlmTriggerTracker.detectYellowGateArrows(leftOnlyArrows))
 
-        // 4) Yellow gate arrows ▼ on BOTH halves fire IMMEDIATELY even 300ms after a background request!
+        // 4) Two symmetric small ▼ arrows (36 px each, in 12..90) trigger IMMEDIATELY even during 8s cooldown!
         val bothArrows = leftOnlyArrows.copy(Bitmap.Config.ARGB_8888, true)
-        for (y in 130 until 140) {
-            for (x in 135 until 145) { // 100 yellow px in right half (X 67.5%..72.5%, Y 32.5%..35%)
+        for (y in 130 until 136) {
+            for (x in 136 until 142) { // 36 yellow px (within 12..90) in right zone (X 68%..71%, Y 32.5%..34%)
                 bothArrows.setPixel(x, y, brightYellow)
             }
         }
         assertTrue(VlmTriggerTracker.detectYellowGateArrows(bothArrows))
+
+        // 5) Yellow combat VFX / background (> 90 px in a zone) must be REJECTED!
+        val yellowVfx = bothArrows.copy(Bitmap.Config.ARGB_8888, true)
+        for (y in 125 until 140) {
+            for (x in 50 until 65) { // 225 yellow px > 90 in left zone -> false
+                yellowVfx.setPixel(x, y, brightYellow)
+            }
+        }
+        assertFalse(VlmTriggerTracker.detectYellowGateArrows(yellowVfx))
 
         val tracker = VlmTriggerTracker()
         tracker.markRequestCompleted(nowMs = 10_000L, wasWaitResponse = true, wasArrowTrigger = false)
@@ -416,6 +449,7 @@ class VlmSystemTest {
         white.recycle()
         leftOnlyArrows.recycle()
         bothArrows.recycle()
+        yellowVfx.recycle()
     }
 
     @Test

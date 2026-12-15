@@ -60,10 +60,11 @@ sealed class VlmModelsFetchResult {
 object VlmClient {
 
     private const val TAG = "VlmClient"
-    const val TARGET_IMAGE_WIDTH_PX = 640
-    const val JPEG_QUALITY = 75
+    const val CROP_TOP_HEIGHT_FRACTION = 0.70f
+    const val TARGET_IMAGE_WIDTH_PX = 480
+    const val JPEG_QUALITY = 62
     const val CONNECT_TIMEOUT_MS = 5_000
-    const val READ_TIMEOUT_MS = 8_500
+    const val READ_TIMEOUT_MS = 12_000
     const val HTTP_BAD_REQUEST = 400
     const val HTTP_TOO_MANY_REQUESTS = 429
     const val HTTP_SERVICE_UNAVAILABLE = 503
@@ -74,7 +75,7 @@ object VlmClient {
     private const val MAX_ERROR_BODY_LOG_CHARS = 120
     private const val DEFAULT_LEFT_GATE_NORM_X = 295
     private const val DEFAULT_RIGHT_GATE_NORM_X = 705
-    private const val DEFAULT_GATE_NORM_Y = 435
+    private const val DEFAULT_GATE_NORM_Y = 620
 
     private val keyRotationLock = Any()
     private var activeApiKeyIndex: Int = 0
@@ -91,14 +92,16 @@ object VlmClient {
         """.trimIndent()
 
     /**
-     * Scales [bitmap] down to [TARGET_IMAGE_WIDTH_PX] (640 px) preserving aspect ratio, compresses
-     * to JPEG (quality 75) in Base64, logs per-phase timings to [VlmLogger], and queries the
-     * configured VLM endpoint on [Dispatchers.IO].
+     * Crops the top 70% of [bitmap] (dropping the bottom 30% skill bar), scales to
+     * [TARGET_IMAGE_WIDTH_PX] (480 px) preserving aspect ratio, compresses to JPEG (quality 62)
+     * in Base64, logs per-phase timings to [VlmLogger], and queries the configured VLM endpoint.
      *
      * - On HTTP 429: never switches models on the same key; rotates circularly to the next key
      *   in the pool (if multiple keys are configured) or returns 429 so the service pauses 15s.
-     * - On HTTP 503 or [SocketTimeoutException]: performs one automatic fallback retry to
-     *   `gemini-flash-latest` (or `gemini-3.5-flash-lite` if primary is already `gemini-flash-latest`).
+     * - On HTTP 503 ONLY: performs one automatic fallback retry to `gemini-flash-latest`
+     *   (or `gemini-3.5-flash-lite` if primary is already `gemini-flash-latest`).
+     * - On [SocketTimeoutException]: returns timeout error immediately without sending a second
+     *   request over a slow VPN connection.
      */
     suspend fun analyzeScreen(
         bitmap: Bitmap,
@@ -205,26 +208,44 @@ object VlmClient {
         }
 
     /**
-     * Scales [bitmap] down to width [TARGET_IMAGE_WIDTH_PX] (640 px, preserving aspect ratio) and
-     * compresses to Base64 JPEG with quality [JPEG_QUALITY] (75). Never recycles caller's [bitmap].
+     * Maps normalized VLM coordinates (`0..1000`) back to full-screen pixel coordinates,
+     * accounting for the top 70% crop ([CROP_TOP_HEIGHT_FRACTION]) sent to the model.
+     */
+    fun mapNormalizedCoordsToScreen(
+        normX: Int,
+        normY: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): Pair<Float, Float> {
+        val realX = (normX.coerceIn(0, 1000) / 1000f) * screenWidth.coerceAtLeast(1)
+        val realY =
+            (normY.coerceIn(0, 1000) / 1000f) *
+                (screenHeight.coerceAtLeast(1) * CROP_TOP_HEIGHT_FRACTION)
+        return realX to realY
+    }
+
+    /**
+     * Crops the top 70% of [bitmap], scales down to width [TARGET_IMAGE_WIDTH_PX] (480 px,
+     * preserving aspect ratio), and compresses to Base64 JPEG with quality [JPEG_QUALITY] (62).
+     * Never recycles caller's [bitmap].
      */
     fun encodeBitmapToJpegBase64(bitmap: Bitmap): String =
         encodeBitmapToJpegWithStats(bitmap).base64
 
     private fun encodeBitmapToJpegWithStats(bitmap: Bitmap): EncodedScreenshot {
-        val scaled = scaleBitmapForVlm(bitmap, TARGET_IMAGE_WIDTH_PX)
-        val shouldRecycleScaled = scaled !== bitmap
+        val prepared = cropAndScaleBitmapForVlm(bitmap, TARGET_IMAGE_WIDTH_PX, CROP_TOP_HEIGHT_FRACTION)
+        val shouldRecyclePrepared = prepared !== bitmap
         return try {
             val output = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
+            prepared.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
             val bytes = output.toByteArray()
             EncodedScreenshot(
                 base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
                 byteCount = bytes.size,
             )
         } finally {
-            if (shouldRecycleScaled && !scaled.isRecycled) {
-                scaled.recycle()
+            if (shouldRecyclePrepared && !prepared.isRecycled) {
+                prepared.recycle()
             }
         }
     }
@@ -302,12 +323,12 @@ object VlmClient {
     }
 
     /**
-     * Automatic model fallback is triggered ONLY on HTTP 503 (server overload) or
-     * [SocketTimeoutException] ([ERROR_CODE_TIMEOUT]). HTTP 429 is handled exclusively via key
-     * rotation or service rate-limit cooldown.
+     * Automatic model fallback is triggered ONLY on HTTP 503 (server overload).
+     * Socket timeouts return immediately without firing a second request over a slow VPN,
+     * and HTTP 429 is handled exclusively via key rotation or service rate-limit cooldown.
      */
     internal fun isFallbackError(errorCode: Int): Boolean =
-        errorCode == HTTP_SERVICE_UNAVAILABLE || errorCode == ERROR_CODE_TIMEOUT
+        errorCode == HTTP_SERVICE_UNAVAILABLE
 
     /**
      * Returns the single automatic fallback Gemini model for [config]:
@@ -334,6 +355,45 @@ object VlmClient {
     internal fun shouldDisableThinkingForModel(modelName: String): Boolean =
         !modelName.contains("lite", ignoreCase = true) &&
             !modelName.contains("pro", ignoreCase = true)
+
+    /**
+     * Crops the top [heightFraction] (70%) of [bitmap] to remove the bottom skill bar, then
+     * scales down to [targetWidth] (480 px) preserving aspect ratio. Never recycles [bitmap].
+     */
+    internal fun cropAndScaleBitmapForVlm(
+        bitmap: Bitmap,
+        targetWidth: Int = TARGET_IMAGE_WIDTH_PX,
+        heightFraction: Float = CROP_TOP_HEIGHT_FRACTION,
+    ): Bitmap {
+        val srcWidth = bitmap.width
+        val srcHeight = bitmap.height
+        if (srcWidth <= 0 || srcHeight <= 0) return bitmap
+
+        val croppedHeight =
+            (srcHeight * heightFraction).roundToInt().coerceIn(1, srcHeight)
+        val cropped =
+            if (croppedHeight < srcHeight) {
+                Bitmap.createBitmap(bitmap, 0, 0, srcWidth, croppedHeight)
+            } else {
+                bitmap
+            }
+
+        if (srcWidth <= targetWidth) {
+            return cropped
+        }
+
+        val targetHeight =
+            (croppedHeight.toFloat() * targetWidth.toFloat() / srcWidth.toFloat())
+                .roundToInt()
+                .coerceAtLeast(1)
+        return try {
+            Bitmap.createScaledBitmap(cropped, targetWidth, targetHeight, true)
+        } finally {
+            if (cropped !== bitmap && !cropped.isRecycled) {
+                cropped.recycle()
+            }
+        }
+    }
 
     internal fun scaleBitmapForVlm(bitmap: Bitmap, targetWidth: Int): Bitmap {
         val srcWidth = bitmap.width

@@ -156,72 +156,82 @@ class VlmTriggerTracker(
         const val CHAT_BAND_TOP_FRACTION = 0.53f
         const val CHAT_BAND_BOTTOM_FRACTION = 0.61f
 
-        // Yellow gate-arrow ▼ detection strip (Y 28%..42%, X 15%..85%)
-        const val ARROW_BAND_TOP_FRACTION = 0.28f
-        const val ARROW_BAND_BOTTOM_FRACTION = 0.42f
-        const val ARROW_BAND_LEFT_FRACTION = 0.15f
-        const val ARROW_BAND_RIGHT_FRACTION = 0.85f
+        // Symmetric yellow gate-arrow ▼ zones: Y 30%..38%, Left X 18%..40%, Right X 60%..82%
+        const val ARROW_BAND_TOP_FRACTION = 0.30f
+        const val ARROW_BAND_BOTTOM_FRACTION = 0.38f
+        const val ARROW_LEFT_MIN_X_FRACTION = 0.18f
+        const val ARROW_LEFT_MAX_X_FRACTION = 0.40f
+        const val ARROW_RIGHT_MIN_X_FRACTION = 0.60f
+        const val ARROW_RIGHT_MAX_X_FRACTION = 0.82f
         const val ARROW_HUE_MIN = 42f
         const val ARROW_HUE_MAX = 60f
-        const val ARROW_SAT_MIN = 0.65f
-        const val ARROW_VAL_MIN = 0.80f
-        const val ARROW_MIN_PIXELS_PER_SIDE = 25
+        const val ARROW_SAT_MIN = 0.70f
+        const val ARROW_VAL_MIN = 0.82f
+        const val ARROW_MIN_PIXELS_PER_ZONE = 12
+        const val ARROW_MAX_PIXELS_PER_ZONE = 90
 
         /**
-         * Scans the central gate-arrow strip (Y 28%..42%, X 15%..85%) for bright yellow ▼
-         * indicator pixels (Hue 42..60, Sat >= 0.65, Val >= 0.80).
-         * Returns `true` when >= 25 qualifying yellow pixels exist in BOTH left and right halves.
+         * Scans two symmetric central gate-arrow zones (`Y 30%..38%`, left `X 18%..40%` and right
+         * `X 60%..82%`) for bright yellow ▼ pixels (`Hue 42..60`, `Sat >= 0.70`, `Val >= 0.82`).
+         *
+         * Returns `true` ONLY when BOTH left and right zones each contain between `12` and `90`
+         * qualifying pixels — rejecting large yellow backgrounds or combat VFX (> 90 px).
          */
         fun detectYellowGateArrows(bitmap: Bitmap): Boolean {
             val width = bitmap.width
             val height = bitmap.height
             if (width < 20 || height < 20) return false
 
-            val leftX = (width * ARROW_BAND_LEFT_FRACTION).toInt().coerceIn(0, width - 1)
-            val rightX = (width * ARROW_BAND_RIGHT_FRACTION).toInt().coerceIn(leftX + 1, width)
-            val midX = (width * 0.50f).toInt().coerceIn(leftX, rightX)
             val topY = (height * ARROW_BAND_TOP_FRACTION).toInt().coerceIn(0, height - 1)
             val bottomY = (height * ARROW_BAND_BOTTOM_FRACTION).toInt().coerceIn(topY + 1, height)
-            val bandW = rightX - leftX
-            if (bandW <= 1) return false
 
-            val rowPixels = IntArray(bandW)
+            val leftStartX = (width * ARROW_LEFT_MIN_X_FRACTION).toInt().coerceIn(0, width - 1)
+            val leftEndX = (width * ARROW_LEFT_MAX_X_FRACTION).toInt().coerceIn(leftStartX + 1, width)
+            val rightStartX = (width * ARROW_RIGHT_MIN_X_FRACTION).toInt().coerceIn(0, width - 1)
+            val rightEndX = (width * ARROW_RIGHT_MAX_X_FRACTION).toInt().coerceIn(rightStartX + 1, width)
+
+            val leftW = leftEndX - leftStartX
+            val rightW = rightEndX - rightStartX
+            if (leftW <= 0 || rightW <= 0) return false
+
+            val leftRow = IntArray(leftW)
+            val rightRow = IntArray(rightW)
             val hsv = FloatArray(3)
             var leftYellowCount = 0
             var rightYellowCount = 0
-            val midOffset = midX - leftX
 
             for (y in topY until bottomY) {
-                bitmap.getPixels(rowPixels, 0, bandW, leftX, y, bandW, 1)
-                for (i in 0 until bandW) {
-                    val isLeft = i < midOffset
-                    if (isLeft && leftYellowCount >= ARROW_MIN_PIXELS_PER_SIDE) continue
-                    if (!isLeft && rightYellowCount >= ARROW_MIN_PIXELS_PER_SIDE) continue
+                bitmap.getPixels(leftRow, 0, leftW, leftStartX, y, leftW, 1)
+                for (i in 0 until leftW) {
+                    if (isQualifyingYellowArrowPixel(leftRow[i], hsv)) {
+                        leftYellowCount++
+                        if (leftYellowCount > ARROW_MAX_PIXELS_PER_ZONE) return false
+                    }
+                }
 
-                    val px = rowPixels[i]
-                    val r = Color.red(px)
-                    val g = Color.green(px)
-                    val b = Color.blue(px)
-                    // Fast mathematical pre-filter for Val >= 0.80, Sat >= 0.65, Hue 42..60
-                    if (r < 204 || g < 90 || b > 90) continue
-
-                    Color.RGBToHSV(r, g, b, hsv)
-                    if (
-                        hsv[0] in ARROW_HUE_MIN..ARROW_HUE_MAX &&
-                            hsv[1] >= ARROW_SAT_MIN &&
-                            hsv[2] >= ARROW_VAL_MIN
-                    ) {
-                        if (isLeft) leftYellowCount++ else rightYellowCount++
-                        if (
-                            leftYellowCount >= ARROW_MIN_PIXELS_PER_SIDE &&
-                                rightYellowCount >= ARROW_MIN_PIXELS_PER_SIDE
-                        ) {
-                            return true
-                        }
+                bitmap.getPixels(rightRow, 0, rightW, rightStartX, y, rightW, 1)
+                for (i in 0 until rightW) {
+                    if (isQualifyingYellowArrowPixel(rightRow[i], hsv)) {
+                        rightYellowCount++
+                        if (rightYellowCount > ARROW_MAX_PIXELS_PER_ZONE) return false
                     }
                 }
             }
-            return false
+
+            return leftYellowCount in ARROW_MIN_PIXELS_PER_ZONE..ARROW_MAX_PIXELS_PER_ZONE &&
+                rightYellowCount in ARROW_MIN_PIXELS_PER_ZONE..ARROW_MAX_PIXELS_PER_ZONE
+        }
+
+        private fun isQualifyingYellowArrowPixel(px: Int, hsv: FloatArray): Boolean {
+            val r = Color.red(px)
+            val g = Color.green(px)
+            val b = Color.blue(px)
+            // Fast mathematical pre-filter for Val >= 0.82, Sat >= 0.70, Hue 42..60
+            if (r < 209 || g < 140 || b > 77) return false
+            Color.RGBToHSV(r, g, b, hsv)
+            return hsv[0] in ARROW_HUE_MIN..ARROW_HUE_MAX &&
+                hsv[1] >= ARROW_SAT_MIN &&
+                hsv[2] >= ARROW_VAL_MIN
         }
 
         /**
